@@ -142,6 +142,18 @@
         }
       }
     ],
+    "colors": [
+      {
+        "id": "vskernel.unusedFileForeground",
+        "description": "Source files that the current kernel config does not use.",
+        "defaults": {
+          "dark": "disabledForeground",
+          "light": "disabledForeground",
+          "highContrast": "disabledForeground",
+          "highContrastLight": "disabledForeground"
+        }
+      }
+    ],
     "configuration": {
       "title": "VSKernel",
       "properties": {
@@ -189,6 +201,12 @@
           "type": "string",
           "default": "",
           "description": "GDB program. For cross debugging, use gdb-multiarch.",
+          "scope": "resource"
+        },
+        "vskernel.dimUnusedFiles": {
+          "type": "boolean",
+          "default": true,
+          "description": "Dim source files that the current kernel config does not use.",
           "scope": "resource"
         },
         "vskernel.checkpatch.onSave": {

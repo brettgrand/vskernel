@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, test } from 'node:test';
 import { parseCheckpatch } from '../src/core/checkpatch';
-import { changes, configValues, fileKinds, FileLists, parseDryRun, planDir, planSource, setUpPlan, sourceFiles } from '../src/core/files';
+import { changes, configValues, fileKinds, FileLists, leftOut, parseDryRun, planDir, planSource, setUpPlan, sourceFiles } from '../src/core/files';
 import { parseCompilerLine } from '../src/core/gcc';
 import { KconfigSession } from '../src/core/kconfig';
 import { BuildConfig, makeArgs, moduleName, moduleTarget, relativeToTree } from '../src/core/make';
@@ -171,10 +171,16 @@ test('what a config change does to files and options', () => {
     [{ name: 'A', from: 'y', to: 'm' }]);
 });
 
+test('files that a config leaves out', () => {
+  const out = leftOut(['mm/a.c', 'mm/b.c', 'fs/x/a.c', 'fs/x/y/b.c', 'fs/z.c', 'tools/t.c', 'kernel/bounds.c',
+    'arch/x86/k.c', 'arch/x86/boot/m.c', 'arch/arm/boot/m.c', 'arch/arm/k.lds.S'], ['mm/a.c', 'fs/z.c', 'arch/x86/k.c']);
+  assert.deepEqual([...out].sort(), ['arch/arm', 'arch/arm/boot', 'arch/arm/boot/m.c', 'arch/arm/k.lds.S', 'fs/x', 'fs/x/a.c', 'fs/x/y', 'fs/x/y/b.c', 'mm/b.c']);
+});
+
 /** A stand-in for the kernel's Makefile that compiles x.c only if X is set, and counts its runs. */
 const FAKE = 'prepare:\n\t@echo run >> $(CURDIR)/../runs\nall:\n\t@: $(if $(findstring X=y,$(file <.vskernel/files/.config)),; gcc -c -o x.o $(CURDIR)/x.c); gcc -c -o y.o $(CURDIR)/y.c\n';
 test('file lists are remembered until a Makefile changes, and can be stopped', async () => {
-  const dir = scratch({ 'tree/Makefile': FAKE, 'tree/x.c': '', 'tree/y.c': '', 'obj/.config': '' });
+  const dir = scratch({ 'tree/Makefile': FAKE, 'tree/x.c': '', 'tree/y.c': '# include "inc/i.c"\n', 'tree/inc/i.c': '#include <inc/j.c>\n', 'tree/inc/j.c': '', 'obj/.config': '' });
   const c: BuildConfig = { tree: path.join(dir, 'tree'), objDir: path.join(dir, 'obj'), jobs: 1, extraArgs: [] };
   // The fake Makefile reads the plan's config relative to the tree.
   fs.symlinkSync(path.join(c.objDir, '.vskernel'), path.join(c.tree, '.vskernel'));
@@ -183,9 +189,10 @@ test('file lists are remembered until a Makefile changes, and can be stopped', a
   const runs = () => fs.readFileSync(path.join(dir, 'runs'), 'utf8').split('\n').length - 1;
   const lists = new FileLists(c), on = new AbortController().signal;
   const [a, b] = await Promise.all([lists.get('CONFIG_X=y\n', on), lists.get('', on)]);
-  assert.deepEqual([[...a.keys()], [...b.keys()]], [['x.c', 'y.c'], ['y.c']]);
+  assert.deepEqual([[...a.kinds.keys()], [...b.kinds.keys()]], [['x.c', 'y.c'], ['y.c']]);
   await lists.get('CONFIG_X=y\n', on);
   assert.equal(runs(), 2);
+  assert.deepEqual([...b.used].sort(), ['inc/i.c', 'inc/j.c', 'y.c']);
   fs.writeFileSync(path.join(c.tree, 'Makefile'), FAKE);
   await lists.get('CONFIG_X=y\n', on);
   assert.equal(runs(), 3);
@@ -193,7 +200,7 @@ test('file lists are remembered until a Makefile changes, and can be stopped', a
   const stopped = lists.get('CONFIG_NEW=y\n', stop.signal);
   stop.abort();
   await assert.rejects(stopped, /Stopped/);
-  assert.equal((await lists.get('', on)).size, 1);
+  assert.equal((await lists.get('', on)).kinds.size, 1);
 });
 
 test('view of a source tree that is also built in', () => {

@@ -33,7 +33,7 @@ class ConfigDocument implements vscode.CustomDocument {
   private readonly lists: FileLists;
 
   constructor(readonly uri: vscode.Uri, readonly config: BuildConfig, readonly session: KconfigSession) {
-    this.lists = new FileLists(config);
+    this.lists = FileLists.for(config);
     this.touch();
     // Polling also works outside the workspace and when the file is replaced.
     fs.watchFile(uri.fsPath, { interval: 1000 }, this.onDiskChange);
@@ -92,7 +92,7 @@ class ConfigDocument implements vscode.CustomDocument {
         await new Promise(resolve => setTimeout(resolve, 1000));
         if (signal.aborted) return;
         try {
-          review.files = changes(await old, await this.lists.get(after, signal));
+          review.files = changes((await old).kinds, (await this.lists.get(after, signal)).kinds);
         } catch (e) {
           review.error = (e as Error).message;
         }

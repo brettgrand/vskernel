@@ -13,6 +13,7 @@ import { BuildConfig, isArm64Config, makeArgs, moduleTarget, objectTarget, relat
 import { PI_CROSS_COMPILE, piConfigArgs, piDefconfig, piDeploy, piMissingOptions } from './core/pi';
 import { Rpi4Target, SshTarget, Target, VNG_GDB, VngTarget, sq, sshDeployKernel, sshReloadModule, vmFiles, vmShell, vngArgs, vngReloadModule } from './core/target';
 import { builtRelease, discoverTrees, findTree, foreignObjDir, isKernelTree, staleBuild, treeVersion } from './core/tree';
+import { Dimming } from './dimming';
 import { KconfigEditor, VIEW_TYPE } from './kconfigEditor';
 import { KernelView, showMenu } from './menu';
 
@@ -25,6 +26,7 @@ let log: vscode.LogOutputChannel;
 let compilerDiagnostics: vscode.DiagnosticCollection;
 let kconfigEditor: KconfigEditor;
 let kernelView: KernelView;
+let dimming: Dimming;
 let menuStatus: vscode.StatusBarItem;
 let treeStatus: vscode.StatusBarItem;
 let targetStatus: vscode.StatusBarItem;
@@ -92,12 +94,17 @@ async function buildConfig(): Promise<BuildConfig> {
   const tree = currentTree() ?? await selectTree();
   if (!tree) throw new Cancelled();
   const c = configFor(tree);
-  const forArm = isArm64Config(path.join(c.objDir, '.config'));
-  const wantArm = c.arch === 'arm64' || (!c.arch && process.arch === 'arm64');
-  if (forArm !== undefined && forArm !== wantArm && (!c.arch || ['arm64', 'x86', 'x86_64'].includes(c.arch))) {
+  if (otherProcessor(c)) {
     throw new UserError(`${c.objDir} is configured for a different processor than "${currentTarget().name}" has. Set a separate buildDir for that target.`);
   }
   return c;
+}
+
+/** Whether the existing .config is for a different processor than the build would be. */
+function otherProcessor(c: BuildConfig): boolean {
+  const forArm = isArm64Config(path.join(c.objDir, '.config'));
+  const wantArm = c.arch === 'arm64' || (!c.arch && process.arch === 'arm64');
+  return forArm !== undefined && forArm !== wantArm && (!c.arch || ['arm64', 'x86', 'x86_64'].includes(c.arch));
 }
 
 /** Settings for building `tree` for the current target, or for the existing build in `buildDir`. */
@@ -131,9 +138,20 @@ function currentTarget(): Target {
   return all.find(t => t.name === state.get('target')) ?? all[0];
 }
 
+function buildToDim(tree: string): BuildConfig | undefined {
+  if (!settings(tree).get('dimUnusedFiles')) return undefined;
+  try {
+    const c = configFor(tree);
+    return otherProcessor(c) ? undefined : c;
+  } catch {
+    return undefined; // Commands report wrong settings.
+  }
+}
+
 function refreshStatus() {
   kernelView.refresh();
   const tree = currentTree();
+  dimming.use(tree ? buildToDim(tree) : undefined);
   const several = !tree && workspaceTrees().length > 1;
   if (!tree && !several) {
     menuStatus.hide();
@@ -578,6 +596,7 @@ export function activate(context: vscode.ExtensionContext) {
     const tree = currentTree();
     return { tree: tree && `${path.basename(tree)} ${treeVersion(tree) ?? ''}`, target: currentTarget().name };
   });
+  dimming = new Dimming(log);
   menuStatus = vscode.window.createStatusBarItem('vskernel.menu', vscode.StatusBarAlignment.Left, 12);
   menuStatus.name = 'Kernel Menu';
   menuStatus.text = '$(chip) Kernel';
@@ -616,6 +635,7 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.window.registerCustomEditorProvider(VIEW_TYPE, kconfigEditor, { webviewOptions: { retainContextWhenHidden: true } }),
     vscode.languages.registerDefinitionProvider({ scheme: 'file' }, optionDefinitions),
+    dimming, vscode.window.registerFileDecorationProvider(dimming),
     log, diagnostics, compilerDiagnostics, menuStatus, treeStatus,
     vscode.window.registerTreeDataProvider('vskernel.actions', kernelView),
     targetStatus,
@@ -626,6 +646,7 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.workspace.onDidCloseTextDocument(d => diagnostics.delete(d.uri)),
     vscode.workspace.onDidSaveTextDocument(d => {
       const tree = currentTree();
+      if (/^(Makefile|Kbuild|Kconfig)/.test(path.basename(d.fileName))) dimming.refresh();
       if (tree && relativeToTree(tree, d.fileName) && settings().get('checkpatch.onSave') && /\.[chS]$/.test(d.fileName)) checkpatch(d).catch(e => log.error(e));
     }),
   );

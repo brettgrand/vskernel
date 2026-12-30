@@ -128,6 +128,12 @@ files takes a while, about as long as **List Files in This Config** and twice
 that for the first edit, but you can go on editing or save without waiting. Files
 in which only some of the code depends on an option are not listed.
 
+In the Explorer, source files that the saved config does not use are dimmed, as
+are folders in which it uses none. The first time takes about as long as **List
+Files in This Config**. It then follows changes to `.config`, Makefiles and the
+git branch by itself. Headers, and folders that no config option decides about, such as
+`tools`, are never dimmed. Turn this off with `vskernel.dimUnusedFiles`.
+
 In source files, Go to Definition (`F12`) on a `CONFIG_` name opens its Kconfig
 definition.
 
