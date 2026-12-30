@@ -7,6 +7,8 @@
   const saved = vscode.getState() ?? {};
   let menu = saved.menu ?? 0, selected = -1, open = new Set(saved.open ?? [0]);
   $('all').checked = saved.all ?? false;
+  /** What is known about the selected option. `files` arrives later than `info`. */
+  let info, files;
   let review, reviewSaved = false, reviewShown = false;
 
   const el = (tag, props = {}, ...kids) => {
@@ -167,6 +169,10 @@
   }
 
   function select(id) {
+    if (id !== selected) {
+      info = files = undefined;
+      if (nodes[id].kind === 'config' && nodes[id].name) vscode.postMessage({ type: 'files', id });
+    }
     selected = id;
     reviewShown = false;
     drawSummary();
@@ -186,16 +192,50 @@
       ? el('button', { className: 'link', textContent: part, onclick: () => reveal(part) }) : part);
   }
 
+  const sourceLink = (file, line) => el('button', { className: 'link', textContent: line > 1 ? `${file}:${line}` : file,
+    onclick: () => vscode.postMessage({ type: 'source', file, line }) });
+
+  /** A list that starts short. */
+  function longList(items) {
+    const FIRST = 15, ul = el('ul', {}, ...items.slice(0, FIRST));
+    if (items.length > FIRST) {
+      const more = el('button', { className: 'link', textContent: `Show all ${items.length}` });
+      more.onclick = () => ul.replaceChildren(...items);
+      ul.append(el('li', {}, more));
+    }
+    return ul;
+  }
+
+  /** The files that depend on the selected option. */
+  function drawFiles() {
+    if (!files) return [el('h3', { textContent: 'Files' }), el('p', { className: 'dim', textContent: 'Finding files…' })];
+    if (files.error) return [el('h3', { textContent: 'Files' }), el('p', { className: 'missing', textContent: files.error })];
+    const { files: added, folders, partial, uses } = files.found, out = [];
+    if (added.length || folders.length) {
+      out.push(el('h3', { textContent: `Adds ${added.length ? count(added.length, 'file') : 'files'}` }),
+        longList([...added.map(f => el('li', {}, sourceLink(f, 1))),
+          ...folders.map(f => el('li', {}, sourceLink(f, 1), el('span', { className: 'dim', textContent: ' has further options' })))]),
+        el('p', { className: 'dim', textContent: `Some may also need other options.${partial ? ' More files may be missing from this list, because these Makefiles are too complex to read in full.' : ''}` }));
+    }
+    if (uses.length) {
+      out.push(el('h3', { textContent: `Changes code in ${count(uses.length, 'file')}` }), longList(uses.map(u => el('li', {}, sourceLink(u.file, u.line),
+        u.count > 1 ? el('span', { className: 'dim', textContent: ` and ${count(u.count - 1, 'more place')}` }) : ''))));
+    }
+    return out.length ? out : [el('h3', { textContent: 'Files' }), el('p', { className: 'dim', textContent: 'No files depend directly on this option.' })];
+  }
+
   function drawDetails(id, info) {
     const n = nodes[id], out = [el('h2', { textContent: label(id) })];
     const list = (title, items) => items.length && out.push(el('h3', { textContent: title }), el('ul', {}, ...items));
     const about = [n.name && `CONFIG_${n.name}`, n.type !== 'unknown' && n.kind === 'config' && n.type, info.range && `range ${info.range.join(' to ')}`].filter(Boolean);
     out.push(el('div', { className: 'dim' }, about.join(' · '), about.length ? ' · ' : '',
-      el('button', { className: 'link', textContent: `${info.file}:${info.line}`, onclick: () => vscode.postMessage({ type: 'source', file: info.file, line: info.line }) })));
+      el('button', { className: 'link', textContent: `${info.file}:${info.line}`, onclick: () => vscode.postMessage({ type: 'source', file: info.file, line: info.line }) }),
+      ...(n.kind === 'config' && n.name ? [' · ', el('button', { className: 'link', textContent: 'Files', onclick: () => $('details').querySelector('.files').scrollIntoView() })] : [])));
     const missing = info.depends.filter(d => d[1] === 'n');
     if (!visible(id) && missing.length) list('Unavailable because these are not met', missing.map(d => el('li', { className: 'missing' }, ...linked(d[0]))));
     if (info.selectedBy.length && n.type !== 'string') list('Turned on by', info.selectedBy.map(d => el('li', {}, ...linked(d[0]))));
     out.push(el('p', { className: 'help', textContent: info.help || 'No help text.' }));
+    if (n.kind === 'config' && n.name) out.push(el('div', { className: 'files' }, ...drawFiles()));
     list('Depends on', info.depends.map(d => el('li', {}, ...linked(d[0]))));
     list('Also turns on', info.selects.map(s => el('li', {}, ...linked(s))));
     list('Suggests', info.implies.map(s => el('li', {}, ...linked(s))));
@@ -316,7 +356,15 @@
       drawSummary();
       if (reviewShown) drawReview();
     } else if (m.type === 'info' && m.id === selected && !reviewShown) {
-      drawDetails(m.id, m.info);
+      info = m.info;
+      drawDetails(m.id, info);
+    } else if (m.type === 'files' && m.id === selected) {
+      files = m;
+      if (info && !reviewShown) {
+        const top = $('details').scrollTop;
+        drawDetails(m.id, info);
+        $('details').scrollTop = top;
+      }
     } else if (m.type === 'reveal') {
       reveal(m.name);
     } else if (m.type === 'error') {

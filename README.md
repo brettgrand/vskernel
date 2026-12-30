@@ -119,6 +119,10 @@ For cross builds, set `vskernel.arch` and `vskernel.crossCompile`, and usually
 **Kernel: Configure** edits `.config` in an editor tab. Browse the menus or
 search by name or description, and select an option to see its help and
 dependencies. If an option is unavailable, the details show what it is missing.
+The details also list the source files that the option adds to the build, and the
+files with code that checks it. This is read from the Makefiles and the source, so it
+also works for options that are off. A few drivers, such as amdgpu, have Makefiles too
+complex to read in full, and the list says so.
 Save with `Ctrl+S`, then build.
 
 After an edit, a bar at the top says how many options changed, including those

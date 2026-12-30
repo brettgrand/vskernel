@@ -9,6 +9,7 @@ import { changes, configValues, fileKinds, FileLists, leftOut, parseDryRun, plan
 import { parseCompilerLine } from '../src/core/gcc';
 import { KconfigSession } from '../src/core/kconfig';
 import { BuildConfig, makeArgs, moduleName, moduleTarget, relativeToTree } from '../src/core/make';
+import { controlledFiles, optionFiles } from '../src/core/optionFiles';
 import { piDeploy, piInstall, piMissingOptions, piPreflight } from '../src/core/pi';
 import { sq, sshDeployKernel, sshReloadModule, vngArgs } from '../src/core/target';
 import { discoverTrees, findTree, foreignObjDir, sourceVersion, staleBuild } from '../src/core/tree';
@@ -175,6 +176,27 @@ test('files that a config leaves out', () => {
   const out = leftOut(['mm/a.c', 'mm/b.c', 'fs/x/a.c', 'fs/x/y/b.c', 'fs/z.c', 'tools/t.c', 'kernel/bounds.c',
     'arch/x86/k.c', 'arch/x86/boot/m.c', 'arch/arm/boot/m.c', 'arch/arm/k.lds.S'], ['mm/a.c', 'fs/z.c', 'arch/x86/k.c']);
   assert.deepEqual([...out].sort(), ['arch/arm', 'arch/arm/boot', 'arch/arm/boot/m.c', 'arch/arm/k.lds.S', 'fs/x', 'fs/x/a.c', 'fs/x/y', 'fs/x/y/b.c', 'mm/b.c']);
+});
+
+test('files that depend on an option', async () => {
+  const tree = scratch({
+    'drv/Makefile': 'obj-$(CONFIG_A) += one.o big.o sub/ # note\nbig-y := b1.o \\\n\tb2.o\nbig-$(CONFIG_B) += b3.o\nbig-objs += $(more)\nmore = b4.o\n'
+      + 'ifdef CONFIG_A\nobj-y += in.o\nelse\nobj-y += out.o\nendif\nifeq ($(CONFIG_A),y)\nCFLAGS_x.o := -DX\nendif\nobj-$(CONFIG_AB) += ab.o\nobj-$(CONFIG_A) += opts/\n',
+    'drv/sub/Kbuild': 'obj-y += s.o\nobj-$(CONFIG_B) += no.o\n', 'drv/opts/Makefile': 'obj-$(CONFIG_C) += c.o\n',
+    'arch/x86/Makefile': 'drivers-$(CONFIG_A) += arch/x86/pci/\n', 'arch/x86/pci/Makefile': 'obj-y := p.o\n', 'arch/x86/pci/p.S': '',
+    'mm/u.c': '/* CONFIG_A\n * CONFIG_A */\n#ifdef CONFIG_A\n#endif /* CONFIG_A */\n#if IS_ENABLED(CONFIG_A)\n', 'mm/v.c': '#ifdef CONFIG_AB\n', 'mm/w.h': '#ifdef CONFIG_A_MODULE\n',
+    'arch/arm/k.c': '#ifdef CONFIG_A\n', 'tools/t.c': '#ifdef CONFIG_A\n',
+    ...Object.fromEntries(['one', 'b1', 'b2', 'b3', 'b4', 'in', 'out', 'ab', 'x', 'sub/s', 'sub/no', 'opts/c'].map(f => [`drv/${f}.c`, ''])),
+  });
+  const got = await optionFiles('A', { tree, objDir: tree, arch: 'x86_64', jobs: 1, extraArgs: [] }, new Set(), new AbortController().signal);
+  assert.deepEqual(got.files, ['arch/x86/pci/p.S', 'drv/b1.c', 'drv/b2.c', 'drv/b4.c', 'drv/in.c', 'drv/one.c', 'drv/sub/s.c']);
+  assert.deepEqual(got.folders, ['drv/opts/Makefile']);
+  assert.equal(got.partial, false);
+  fs.appendFileSync(path.join(tree, 'drv/Makefile'), 'include $(X)/Makefile\n');
+  assert.equal(controlledFiles('A', ['drv/Makefile'], tree).partial, true);
+  assert.deepEqual(got.uses, [{ file: 'mm/u.c', line: 3, count: 2 }, { file: 'mm/w.h', line: 1, count: 1 }]);
+  assert.deepEqual(controlledFiles('B', ['drv/Makefile', 'drv/sub/Kbuild'], tree).files, ['drv/b3.c', 'drv/sub/no.c']);
+  assert.ok(controlledFiles('A', ['drv/Makefile'], tree, new Set(['B'])).files.includes('drv/b3.c'));
 });
 
 /** A stand-in for the kernel's Makefile that compiles x.c only if X is set, and counts its runs. */

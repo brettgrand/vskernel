@@ -5,6 +5,7 @@ import * as vscode from 'vscode';
 import { Change, changes, configValues, FileLists } from './core/files';
 import { KconfigSession, KconfigUpdate } from './core/kconfig';
 import { BuildConfig } from './core/make';
+import { optionFiles } from './core/optionFiles';
 
 export const VIEW_TYPE = 'vskernel.kconfig';
 
@@ -23,6 +24,8 @@ class ConfigDocument implements vscode.CustomDocument {
   /** Text being typed that has not been applied yet. */
   draft?: { id: number; value: string };
   readonly panels = new Set<vscode.WebviewPanel>();
+  /** The search for the selected option's files. */
+  searching?: AbortController;
   /** Option to show once the page has loaded. */
   reveal?: string;
   /** The config as last read or saved, completed by Kconfig. */
@@ -125,6 +128,7 @@ class ConfigDocument implements vscode.CustomDocument {
   dispose() {
     this.reviewing?.abort();
     this.closed.abort();
+    this.searching?.abort();
     fs.unwatchFile(this.uri.fsPath, this.onDiskChange);
     this.session.dispose();
   }
@@ -222,6 +226,19 @@ export class KconfigEditor implements vscode.CustomEditorProvider<ConfigDocument
       case 'info':
         await panel.webview.postMessage({ type: 'info', id: m.id, info: await doc.session.info(m.id) });
         break;
+      case 'files': {
+        doc.searching?.abort();
+        const { signal } = doc.searching = new AbortController();
+        try {
+          const { nodes, states } = doc.session;
+          const enabled = new Set(nodes.flatMap((n, i) => n.name && /^[ym]$/.test(states[i][1]) && /^(bool|tristate)$/.test(n.type ?? '') ? [n.name] : []));
+          const found = await optionFiles(nodes[m.id].name!, doc.config, enabled, signal);
+          if (!signal.aborted) await panel.webview.postMessage({ type: 'files', id: m.id, found });
+        } catch (e) {
+          if (!signal.aborted) await panel.webview.postMessage({ type: 'files', id: m.id, error: (e as Error).message });
+        }
+        break;
+      }
       case 'source': {
         const file = path.resolve(doc.config.tree, m.file);
         const at = new vscode.Position(Math.max(0, m.line - 1), 0);
