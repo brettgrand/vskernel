@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { checkpatchArgs, parseCheckpatch } from './core/checkpatch';
 import { gdbConfig } from './core/debug';
-import { CompileCommand, dryRunArgs, planCommands, planSource, prepareArgs, setUpPlan, sourceFiles } from './core/files';
+import { CompileCommand, dryRunArgs, planCommands, planSource, prepareArgs, setUpPlan, sourceFiles, withPlan } from './core/files';
 import { CompilerMessage, parseCompilerLine } from './core/gcc';
 import { findOption } from './core/options';
 import { BuildConfig, isArm64Config, makeArgs, moduleTarget, objectTarget, relativeToTree } from './core/make';
@@ -288,13 +288,15 @@ async function buildFile() {
 /** The commands that compile the kernel with its current config. Needs no build. */
 async function planBuild(c: BuildConfig): Promise<CompileCommand[]> {
   await ensureConfig(c);
-  setUpPlan(c);
-  const cwd = planSource(c);
-  if (!await runTask(c, 'Prepare file list', 'make', prepareArgs(c), cwd)) {
-    throw new UserError('Could not prepare the file list. See the terminal for the reason.');
-  }
-  const output = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'Listing kernel files' },
-    () => new Promise<string>(resolve => execFile('make', dryRunArgs(c), { cwd, maxBuffer: 1 << 30 }, (_e, stdout) => resolve(stdout))));
+  const output = await withPlan(c, async () => {
+    setUpPlan(c);
+    const cwd = planSource(c);
+    if (!await runTask(c, 'Prepare file list', 'make', prepareArgs(c), cwd)) {
+      throw new UserError('Could not prepare the file list. See the terminal for the reason.');
+    }
+    return vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'Listing kernel files' },
+      () => new Promise<string>(resolve => execFile('make', dryRunArgs(c), { cwd, maxBuffer: 1 << 30 }, (_e, stdout) => resolve(stdout))));
+  });
   const commands = planCommands(output, c);
   if (!commands.length) throw new UserError('Make did not list any files for this config.');
   return commands;

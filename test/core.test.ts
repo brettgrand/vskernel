@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, test } from 'node:test';
 import { parseCheckpatch } from '../src/core/checkpatch';
-import { parseDryRun, planSource, setUpPlan, sourceFiles } from '../src/core/files';
+import { changes, configValues, fileKinds, FileLists, parseDryRun, planDir, planSource, setUpPlan, sourceFiles } from '../src/core/files';
 import { parseCompilerLine } from '../src/core/gcc';
 import { KconfigSession } from '../src/core/kconfig';
 import { BuildConfig, makeArgs, moduleName, moduleTarget, relativeToTree } from '../src/core/make';
@@ -157,6 +157,43 @@ test('compile commands from a dry run', () => {
   assert.deepEqual(got.map(c => c.file), [path.join(dir, 'tree/mm/a.c'), path.join(obj, 'lib/gen.c')]);
   assert.equal(got[0].command, `gcc -DX='"a#b"' -c -o mm/a.o ../tree/mm/a.c`);
   assert.deepEqual(sourceFiles(got), [path.join(dir, 'tree/mm/a.c')]);
+});
+
+test('what a config change does to files and options', () => {
+  const tree = scratch({ 'a.c': '', 'b.c': '', 'c.S': '', 'both.c': '' });
+  const c = { ...cfg, tree, objDir: tree };
+  const cc = (file: string, module = false) => ({ directory: planDir(tree), file: path.resolve(tree, file), command: `gcc${module ? ' -DMODULE' : ''} -DMODULES_X -c -o x.o ${file}` });
+  const before = fileKinds([cc('a.c'), cc('b.c', true), cc('both.c', true), cc('both.c')], c);
+  const after = fileKinds([cc('b.c'), cc('c.S', true), cc('both.c'), cc('missing.c')], c);
+  assert.deepEqual(changes(before, after), [
+    { name: 'a.c', from: 'y', to: undefined }, { name: 'b.c', from: 'm', to: 'y' }, { name: 'c.S', from: undefined, to: 'm' }]);
+  assert.deepEqual(changes(configValues('CONFIG_A=y\n# CONFIG_B is not set\nCONFIG_S="x=1"\n'), configValues('CONFIG_A=m\nCONFIG_S="x=1"\n')),
+    [{ name: 'A', from: 'y', to: 'm' }]);
+});
+
+/** A stand-in for the kernel's Makefile that compiles x.c only if X is set, and counts its runs. */
+const FAKE = 'prepare:\n\t@echo run >> $(CURDIR)/../runs\nall:\n\t@: $(if $(findstring X=y,$(file <.vskernel/files/.config)),; gcc -c -o x.o $(CURDIR)/x.c); gcc -c -o y.o $(CURDIR)/y.c\n';
+test('file lists are remembered until a Makefile changes, and can be stopped', async () => {
+  const dir = scratch({ 'tree/Makefile': FAKE, 'tree/x.c': '', 'tree/y.c': '', 'obj/.config': '' });
+  const c: BuildConfig = { tree: path.join(dir, 'tree'), objDir: path.join(dir, 'obj'), jobs: 1, extraArgs: [] };
+  // The fake Makefile reads the plan's config relative to the tree.
+  fs.symlinkSync(path.join(c.objDir, '.vskernel'), path.join(c.tree, '.vskernel'));
+  const old = new Date(Date.now() - 60000);
+  fs.utimesSync(path.join(c.tree, 'Makefile'), old, old);
+  const runs = () => fs.readFileSync(path.join(dir, 'runs'), 'utf8').split('\n').length - 1;
+  const lists = new FileLists(c), on = new AbortController().signal;
+  const [a, b] = await Promise.all([lists.get('CONFIG_X=y\n', on), lists.get('', on)]);
+  assert.deepEqual([[...a.keys()], [...b.keys()]], [['x.c', 'y.c'], ['y.c']]);
+  await lists.get('CONFIG_X=y\n', on);
+  assert.equal(runs(), 2);
+  fs.writeFileSync(path.join(c.tree, 'Makefile'), FAKE);
+  await lists.get('CONFIG_X=y\n', on);
+  assert.equal(runs(), 3);
+  const stop = new AbortController();
+  const stopped = lists.get('CONFIG_NEW=y\n', stop.signal);
+  stop.abort();
+  await assert.rejects(stopped, /Stopped/);
+  assert.equal((await lists.get('', on)).size, 1);
 });
 
 test('view of a source tree that is also built in', () => {

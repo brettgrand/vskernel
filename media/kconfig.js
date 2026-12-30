@@ -7,6 +7,7 @@
   const saved = vscode.getState() ?? {};
   let menu = saved.menu ?? 0, selected = -1, open = new Set(saved.open ?? [0]);
   $('all').checked = saved.all ?? false;
+  let review, reviewSaved = false, reviewShown = false;
 
   const el = (tag, props = {}, ...kids) => {
     const e = Object.assign(document.createElement(tag), props);
@@ -167,6 +168,8 @@
 
   function select(id) {
     selected = id;
+    reviewShown = false;
+    drawSummary();
     $('error').textContent = '';
     $('options').querySelectorAll('.option').forEach(r => r.classList.toggle('selected', +r.dataset.id === id));
     vscode.postMessage({ type: 'info', id });
@@ -200,6 +203,60 @@
     $('details').scrollTop = 0;
   }
 
+  const count = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
+  const fileGroups = files => [
+    ['added', files.filter(f => !f.from)],
+    ['removed', files.filter(f => !f.to)],
+    ['changed from built-in to module', files.filter(f => f.from === 'y' && f.to === 'm')],
+    ['changed from module to built-in', files.filter(f => f.from === 'm' && f.to === 'y')],
+  ].filter(g => g[1].length);
+
+  function drawSummary() {
+    $('review').hidden = !review;
+    if (!review) return;
+    const { options, files, error } = review;
+    const effect = error ? 'Could not work out which files that affects.'
+      : !files ? 'Finding the files that affects…'
+      : !files.length ? 'No files added or removed.'
+      : `${fileGroups(files).map(([what, g], i) => `${i ? g.length : count(g.length, 'file')} ${what}`).join(', ')}.`;
+    $('summary').textContent = options.length
+      ? `${reviewSaved ? 'Saved' : 'Not saved yet'}: ${count(options.length, 'option')} changed. ${effect}`
+      : 'Everything is set as it was last saved.';
+    $('show').hidden = !options.length;
+    $('show').textContent = reviewShown ? 'Hide' : 'Show Changes';
+  }
+
+  /** The value of an option in words, as on its buttons. */
+  function inWords(name, v) {
+    const type = nodes[byName.get(name)]?.type;
+    if (v === undefined) return type === 'bool' || type === 'tristate' || type === undefined ? 'Off' : 'unset';
+    return v === 'm' ? 'Module' : v === 'y' ? (type === 'tristate' ? 'Built-in' : 'On') : v;
+  }
+
+  function drawReview() {
+    const MAX_FILES = 1000, out = [];
+    const list = (title, items) => out.push(el('h3', { textContent: title }), el('ul', {}, ...items.slice(0, MAX_FILES),
+      ...(items.length > MAX_FILES ? [el('li', { className: 'dim', textContent: `and ${items.length - MAX_FILES} more` })] : [])));
+    if (review.error) out.push(el('p', { className: 'missing', textContent: review.error }));
+    for (const [what, group] of fileGroups(review.files ?? [])) {
+      list(`${count(group.length, 'file')} ${what}`, group.map(f => el('li', {},
+        el('button', { className: 'link', textContent: f.name, onclick: () => vscode.postMessage({ type: 'source', file: f.name, line: 1 }) }),
+        what === 'added' ? el('span', { className: 'dim', textContent: f.to === 'm' ? ' module' : ' built-in' }) : '')));
+    }
+    if (review.files) out.push(el('p', { className: 'dim', textContent: 'Options can also change code inside files that are compiled either way. Those files are not listed.' }));
+    list(`${count(review.options.length, 'option')} changed`, review.options.map(o => el('li', {}, ...linked(o.name), `: ${inWords(o.name, o.from)} → ${inWords(o.name, o.to)}`)));
+    const top = $('details').scrollTop;
+    $('details').replaceChildren(...out);
+    $('details').scrollTop = top;
+  }
+
+  $('show').onclick = () => {
+    reviewShown = !reviewShown;
+    drawSummary();
+    if (reviewShown) { drawReview(); $('details').scrollTop = 0; }
+    else if (selected >= 0) vscode.postMessage({ type: 'info', id: selected });
+    else $('details').replaceChildren();
+  };
   $('menus').onclick = e => {
     const row = e.target.closest('.menu');
     if (!row) return;
@@ -249,7 +306,16 @@
       m.states.forEach(s => { states[s[0]] = s; });
       draw();
       if (selected >= 0) vscode.postMessage({ type: 'info', id: selected });
-    } else if (m.type === 'info' && m.id === selected) {
+    } else if (m.type === 'review') {
+      ({ review, saved: reviewSaved } = m);
+      if (reviewShown && !review?.options.length) {
+        reviewShown = false;
+        $('details').replaceChildren();
+        if (selected >= 0) vscode.postMessage({ type: 'info', id: selected });
+      }
+      drawSummary();
+      if (reviewShown) drawReview();
+    } else if (m.type === 'info' && m.id === selected && !reviewShown) {
       drawDetails(m.id, m.info);
     } else if (m.type === 'reveal') {
       reveal(m.name);

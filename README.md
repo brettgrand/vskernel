@@ -121,6 +121,13 @@ search by name or description, and select an option to see its help and
 dependencies. If an option is unavailable, the details show what it is missing.
 Save with `Ctrl+S`, then build.
 
+After an edit, a bar at the top says how many options changed, including those
+switched by other options, and how many source files are added, removed, or
+changed between built-in and module. **Show Changes** lists them. Finding the
+files takes a while, about as long as **List Files in This Config** and twice
+that for the first edit, but you can go on editing or save without waiting. Files
+in which only some of the code depends on an option are not listed.
+
 In source files, Go to Definition (`F12`) on a `CONFIG_` name opens its Kconfig
 definition.
 

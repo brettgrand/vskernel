@@ -2,10 +2,19 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { Change, changes, configValues, FileLists } from './core/files';
 import { KconfigSession, KconfigUpdate } from './core/kconfig';
 import { BuildConfig } from './core/make';
 
 export const VIEW_TYPE = 'vskernel.kconfig';
+
+/** What the edits change, for the page. */
+interface Review {
+  options: Change[];
+  /** Changes between compiled into the kernel (y), into modules (m) and not at all. Undefined while being worked out. */
+  files?: Change[];
+  error?: string;
+}
 
 class ConfigDocument implements vscode.CustomDocument {
   /** Modification time of .config when last read or written, to notice outside changes. */
@@ -16,8 +25,15 @@ class ConfigDocument implements vscode.CustomDocument {
   readonly panels = new Set<vscode.WebviewPanel>();
   /** Option to show once the page has loaded. */
   reveal?: string;
+  /** The config as last read or saved, completed by Kconfig. */
+  private original?: string;
+  private review?: Review;
+  private reviewing?: AbortController;
+  private readonly closed = new AbortController();
+  private readonly lists: FileLists;
 
   constructor(readonly uri: vscode.Uri, readonly config: BuildConfig, readonly session: KconfigSession) {
+    this.lists = new FileLists(config);
     this.touch();
     // Polling also works outside the workspace and when the file is replaced.
     fs.watchFile(uri.fsPath, { interval: 1000 }, this.onDiskChange);
@@ -34,7 +50,69 @@ class ConfigDocument implements vscode.CustomDocument {
     this.dirty = false;
     this.draft = undefined;
     this.post({ type: 'update', states });
+    await this.startOver();
   }
+
+  /** The config with the edits so far, without saving it. */
+  private async current(): Promise<string> {
+    const file = path.join(this.config.objDir, '.vskernel', 'edited.config');
+    await this.session.backup(file);
+    return fs.readFileSync(file, 'utf8');
+  }
+
+  /** Compare with the present state from now on, and forget the last review. */
+  async startOver() {
+    this.reviewing?.abort();
+    this.show(undefined);
+    await this.remember();
+  }
+
+  /** Later edits are compared with the present state. Without it there is no review, but editing still works. */
+  async remember() {
+    this.original = await this.current().catch(() => undefined);
+  }
+
+  /** Work out in the background what the edits change, once they pause. */
+  async startReview() {
+    this.reviewing?.abort();
+    const { signal } = this.reviewing = new AbortController();
+    const before = this.original;
+    if (before === undefined) return;
+    try {
+      const after = await this.current();
+      if (signal.aborted) return;
+      const review: Review = { options: changes(configValues(before), configValues(after)) };
+      this.show(review);
+      if (!review.options.length) {
+        review.files = [];
+      } else {
+        // Every further edit needs this one too, so only closing the editor stops it.
+        const old = this.lists.get(before, this.closed.signal);
+        old.catch(() => { /* Reported below, unless there was another edit. */ });
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        if (signal.aborted) return;
+        try {
+          review.files = changes(await old, await this.lists.get(after, signal));
+        } catch (e) {
+          review.error = (e as Error).message;
+        }
+      }
+      if (!signal.aborted) this.show(review);
+    } catch { /* The helper stopped, which the next edit reports. */ }
+  }
+
+  /** The edits were saved. A review that is still running goes on, for information. */
+  async saved() {
+    this.showReview();
+    await this.remember();
+  }
+
+  private show(review?: Review) {
+    this.review = review;
+    this.showReview();
+  }
+
+  showReview() { this.post({ type: 'review', review: this.review, saved: !this.dirty }); }
 
   diskTime(): number {
     return fs.statSync(this.uri.fsPath, { throwIfNoEntry: false })?.mtimeMs ?? 0;
@@ -45,6 +123,8 @@ class ConfigDocument implements vscode.CustomDocument {
   post(message: unknown) { this.panels.forEach(p => void p.webview.postMessage(message)); }
 
   dispose() {
+    this.reviewing?.abort();
+    this.closed.abort();
     fs.unwatchFile(this.uri.fsPath, this.onDiskChange);
     this.session.dispose();
   }
@@ -74,9 +154,11 @@ export class KconfigEditor implements vscode.CustomEditorProvider<ConfigDocument
       { location: vscode.ProgressLocation.Window, title: 'Reading kernel configuration' },
       () => KconfigSession.start(config, vscode.Uri.joinPath(this.extension, 'helper', 'kconfig.c').fsPath));
     const doc = new ConfigDocument(uri, config, session);
+    await doc.startOver();
     if (context.backupId) {
       await session.load(vscode.Uri.parse(context.backupId).fsPath);
       doc.dirty = true;
+      void doc.startReview();
     }
     doc.reveal = this.pendingReveal;
     this.pendingReveal = undefined;
@@ -106,6 +188,7 @@ export class KconfigEditor implements vscode.CustomEditorProvider<ConfigDocument
   <input id="search" type="search" placeholder="Search options, such as e1000 or USB serial" aria-label="Search options">
   <label><input id="all" type="checkbox"> Show unavailable</label>
 </header>
+<div id="review" hidden><span id="summary" role="status"></span><button id="show" class="link"></button></div>
 <main>
   <nav id="menus" role="tree" aria-label="Menus"></nav>
   <div id="right">
@@ -124,6 +207,7 @@ export class KconfigEditor implements vscode.CustomEditorProvider<ConfigDocument
       case 'ready':
         await panel.webview.postMessage({ type: 'init', nodes: doc.session.nodes, states: doc.session.states, reveal: doc.reveal });
         doc.reveal = undefined;
+        doc.showReview();
         break;
       case 'set':
         doc.draft = undefined;
@@ -162,6 +246,7 @@ export class KconfigEditor implements vscode.CustomEditorProvider<ConfigDocument
   private changed(doc: ConfigDocument, u: KconfigUpdate) {
     doc.post({ type: 'update', states: u.states });
     if (u.changed) {
+      void doc.startReview();
       doc.dirty = true;
       this.changes.fire({ document: doc });
     }
@@ -187,6 +272,7 @@ export class KconfigEditor implements vscode.CustomEditorProvider<ConfigDocument
     doc.touch();
     doc.dirty = false;
     doc.post({ type: 'update', states });
+    await doc.saved();
   }
 
   async saveCustomDocumentAs(doc: ConfigDocument, destination: vscode.Uri) {
