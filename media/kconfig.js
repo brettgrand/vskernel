@@ -1,0 +1,260 @@
+// The configuration page. The extension owns all state; this only shows it.
+(() => {
+  const vscode = acquireVsCodeApi();
+  const $ = id => document.getElementById(id);
+  const MAX_RESULTS = 300;
+  let nodes = [], states = [], children = [], byName = new Map();
+  const saved = vscode.getState() ?? {};
+  let menu = saved.menu ?? 0, selected = -1, open = new Set(saved.open ?? [0]);
+  $('all').checked = saved.all ?? false;
+
+  const el = (tag, props = {}, ...kids) => {
+    const e = Object.assign(document.createElement(tag), props);
+    e.append(...kids);
+    return e;
+  };
+  const value = id => states[id][1], visible = id => !!states[id][2], allowed = id => states[id][3];
+  const remember = () => vscode.setState({ menu, open: [...open], all: $('all').checked });
+  const isMenu = id => nodes[id].kind === 'menu' || nodes[id].submenu;
+  const shown = id => nodes[id].prompt && (visible(id) || $('all').checked);
+  const label = id => nodes[id].prompt || nodes[id].name || '';
+
+  /** Entries that appear under `id`, looking through nodes that have no prompt. */
+  function* entries(id) {
+    for (const c of children[id]) {
+      if (nodes[c].prompt) yield c;
+      else yield* entries(c);
+    }
+  }
+  /** Menus directly below `id`, including those nested inside plain options. */
+  function* submenus(id) {
+    for (const c of entries(id)) {
+      if (isMenu(c)) { if (shown(c)) yield c; }
+      else yield* submenus(c);
+    }
+  }
+  const parentMenu = id => {
+    do id = nodes[id].parent; while (id > 0 && !isMenu(id));
+    return Math.max(id, 0);
+  };
+
+  function drawMenus() {
+    const rows = [];
+    const walk = (id, depth) => {
+      const subs = [...submenus(id)];
+      const expanded = open.has(id);
+      const row = el('div', { className: 'menu' + (id === menu ? ' selected' : ''), tabIndex: 0, title: label(id) },
+        el('span', { className: 'twisty', textContent: subs.length ? (expanded ? '⌄' : '›') : '' }), label(id));
+      row.setAttribute('role', 'treeitem');
+      if (subs.length) row.setAttribute('aria-expanded', expanded);
+      row.style.paddingLeft = `${depth * 12}px`;
+      row.dataset.menu = id;
+      rows.push(row);
+      if (expanded) subs.forEach(s => walk(s, depth + 1));
+    };
+    walk(0, 0);
+    const focus = document.activeElement?.dataset?.menu;
+    $('menus').replaceChildren(...rows);
+    if (focus) $('menus').querySelector(`[data-menu="${focus}"]`)?.focus();
+  }
+
+  function control(id) {
+    const n = nodes[id], box = el('div', { className: 'control' });
+    if (n.kind !== 'config') return box;
+    if (n.type === 'bool' || n.type === 'tristate') {
+      const choices = n.radio ? [['y', 'Select', 4]]
+        : [['n', 'Off', 1], ...(n.type === 'tristate' ? [['m', 'Module', 2]] : []), ['y', n.type === 'tristate' ? 'Built-in' : 'On', 4]];
+      for (const [v, text, bit] of choices) {
+        const on = value(id) === v;
+        const b = el('button', { textContent: n.radio && on ? 'Selected' : text, disabled: !visible(id) || (!n.radio && !(allowed(id) & bit)) });
+        b.setAttribute('aria-pressed', on);
+        b.dataset.key = `${id}:${v}`;
+        b.onclick = () => { select(id); if (!on) set(id, v); };
+        box.append(b);
+      }
+    } else {
+      const input = el('input', { type: 'text', value: value(id), disabled: !visible(id) || !allowed(id) });
+      input.setAttribute('aria-label', label(id));
+      input.dataset.key = `${id}:text`;
+      input.onchange = () => set(id, input.value);
+      box.append(input);
+    }
+    return box;
+  }
+
+  function optionRow(id, depth, showPath) {
+    const n = nodes[id];
+    const text = el('span', { className: 'text' });
+    if (isMenu(id)) text.append(el('button', { className: 'link', textContent: `${label(id)} ›`, onclick: () => go(id) }));
+    else text.append(label(id));
+    if (n.name) text.append(el('span', { className: 'name', textContent: n.name }));
+    if (showPath) text.append(el('div', { className: 'dim', textContent: pathOf(id) }));
+    const row = el('div', { className: `option ${n.kind}${visible(id) ? '' : ' unavailable'}${id === selected ? ' selected' : ''}`, tabIndex: 0 },
+      control(id), text);
+    row.setAttribute('role', 'listitem');
+    row.style.paddingLeft = `${12 + depth * 18}px`;
+    row.dataset.id = id;
+    return row;
+  }
+
+  const pathOf = id => {
+    const parts = [];
+    for (let p = parentMenu(id); p > 0; p = parentMenu(p)) parts.unshift(label(p));
+    return parts.join(' › ') || 'Top level';
+  };
+
+  function search(text) {
+    const words = text.toLowerCase().replace(/\bconfig_/g, '').split(/\s+/).filter(Boolean);
+    const hits = [];
+    nodes.forEach((n, id) => {
+      if (n.kind !== 'config' && n.kind !== 'menu') return;
+      if (!n.prompt || id === 0) return;
+      const name = (n.name ?? '').toLowerCase(), prompt = n.prompt.toLowerCase();
+      if (!words.every(w => name.includes(w) || prompt.includes(w))) return;
+      hits.push([name === words.join('_') ? 0 : name.startsWith(words[0]) ? 1 : 2, visible(id) ? 0 : 1, id]);
+    });
+    return hits.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]).map(h => h[2]);
+  }
+
+  function drawOptions() {
+    const rows = [], text = $('search').value.trim();
+    if (text) {
+      // Results always include unavailable options, so that a search explains why.
+      const hits = search(text);
+      $('crumbs').textContent = hits.length > MAX_RESULTS ? `First ${MAX_RESULTS} of ${hits.length} matches` : `${hits.length} ${hits.length === 1 ? 'match' : 'matches'}`;
+      hits.slice(0, MAX_RESULTS).forEach(id => rows.push(optionRow(id, 0, true)));
+    } else {
+      const walk = (id, depth) => {
+        for (const c of entries(id)) {
+          if (shown(c)) rows.push(optionRow(c, depth));
+          if (!isMenu(c)) walk(c, shown(c) ? depth + 1 : depth);
+        }
+      };
+      $('crumbs').textContent = menu ? [pathOf(menu) === 'Top level' ? '' : pathOf(menu), label(menu)].filter(Boolean).join(' › ') : label(0);
+      if (nodes[menu].kind === 'config') rows.push(optionRow(menu, 0));
+      walk(menu, 0);
+      if (!rows.length) rows.push(el('p', { className: 'option dim', textContent: 'Nothing here is available. Tick "Show unavailable" to see everything.' }));
+    }
+    const key = document.activeElement?.dataset?.key, row = document.activeElement?.dataset?.id, top = $('options').scrollTop;
+    $('options').replaceChildren(...rows);
+    $('options').scrollTop = top;
+    const again = key ? `[data-key="${key}"]` : row ? `[data-id="${row}"]` : '';
+    if (again) $('options').querySelector(again)?.focus();
+  }
+
+  const draw = () => { drawMenus(); drawOptions(); };
+
+  function go(id) {
+    menu = id;
+    $('error').textContent = '';
+    $('search').value = '';
+    for (let p = id; p > 0; p = parentMenu(p)) open.add(p);
+    open.add(0);
+    remember();
+    draw();
+    $('options').scrollTop = 0;
+  }
+
+  function reveal(name) {
+    const id = byName.get(name);
+    if (id === undefined) { $('error').textContent = `${name} has no setting of its own in this kernel.`; return; }
+    if (!shown(id)) $('all').checked = true;
+    go(isMenu(id) ? id : parentMenu(id));
+    select(id);
+    $('options').querySelector(`[data-id="${id}"]`)?.scrollIntoView({ block: 'center' });
+  }
+
+  function select(id) {
+    selected = id;
+    $('error').textContent = '';
+    $('options').querySelectorAll('.option').forEach(r => r.classList.toggle('selected', +r.dataset.id === id));
+    vscode.postMessage({ type: 'info', id });
+  }
+
+  function set(id, v) {
+    $('error').textContent = '';
+    vscode.postMessage({ type: 'set', id, value: v });
+  }
+
+  /** Text with option names turned into links, such as "NET [=y] && !USB [=n]". */
+  function linked(text) {
+    return text.split(/([A-Z0-9_]*[A-Z][A-Z0-9_]*)/).map(part => byName.has(part)
+      ? el('button', { className: 'link', textContent: part, onclick: () => reveal(part) }) : part);
+  }
+
+  function drawDetails(id, info) {
+    const n = nodes[id], out = [el('h2', { textContent: label(id) })];
+    const list = (title, items) => items.length && out.push(el('h3', { textContent: title }), el('ul', {}, ...items));
+    const about = [n.name && `CONFIG_${n.name}`, n.type !== 'unknown' && n.kind === 'config' && n.type, info.range && `range ${info.range.join(' to ')}`].filter(Boolean);
+    out.push(el('div', { className: 'dim' }, about.join(' · '), about.length ? ' · ' : '',
+      el('button', { className: 'link', textContent: `${info.file}:${info.line}`, onclick: () => vscode.postMessage({ type: 'source', file: info.file, line: info.line }) })));
+    const missing = info.depends.filter(d => d[1] === 'n');
+    if (!visible(id) && missing.length) list('Unavailable because these are not met', missing.map(d => el('li', { className: 'missing' }, ...linked(d[0]))));
+    if (info.selectedBy.length && n.type !== 'string') list('Turned on by', info.selectedBy.map(d => el('li', {}, ...linked(d[0]))));
+    out.push(el('p', { className: 'help', textContent: info.help || 'No help text.' }));
+    list('Depends on', info.depends.map(d => el('li', {}, ...linked(d[0]))));
+    list('Also turns on', info.selects.map(s => el('li', {}, ...linked(s))));
+    list('Suggests', info.implies.map(s => el('li', {}, ...linked(s))));
+    $('details').replaceChildren(...out);
+    $('details').scrollTop = 0;
+  }
+
+  $('menus').onclick = e => {
+    const row = e.target.closest('.menu');
+    if (!row) return;
+    const id = +row.dataset.menu;
+    if (e.target.className === 'twisty' || id === menu) {
+      if (open.has(id)) open.delete(id); else open.add(id);
+      remember();
+      drawMenus();
+      if (id === menu) return;
+    }
+    if (e.target.className !== 'twisty') go(id);
+  };
+  $('options').onclick = e => {
+    const row = e.target.closest('[data-id]');
+    if (row && !e.target.closest('button, input')) select(+row.dataset.id);
+  };
+  document.addEventListener('keydown', e => {
+    const row = e.target;
+    if (!row.matches?.('.menu, .option')) return;
+    if (e.key === 'Enter' || e.key === ' ') { row.click(); e.preventDefault(); }
+    const next = e.key === 'ArrowDown' ? row.nextElementSibling : e.key === 'ArrowUp' ? row.previousElementSibling : null;
+    if (next) { next.focus(); e.preventDefault(); }
+    if (row.matches('.menu') && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
+      const id = +row.dataset.menu;
+      if (e.key === 'ArrowRight') open.add(id); else open.delete(id);
+      remember();
+      drawMenus();
+    }
+  });
+  let timer;
+  $('search').oninput = () => { clearTimeout(timer); timer = setTimeout(drawOptions, 120); };
+  $('all').onchange = () => { remember(); draw(); };
+
+  window.addEventListener('message', ({ data: m }) => {
+    if (m.type === 'init') {
+      ({ nodes, states } = m);
+      children = nodes.map(() => []);
+      nodes.forEach((n, id) => {
+        if (n.parent >= 0) children[n.parent].push(id);
+        // An option can be defined in several places; prefer one that can be shown.
+        if (n.name && n.prompt && (!byName.has(n.name) || (visible(id) && !visible(byName.get(n.name))))) byName.set(n.name, id);
+      });
+      if (!nodes[menu]) menu = 0;
+      draw();
+      if (m.reveal) reveal(m.reveal);
+    } else if (m.type === 'update') {
+      m.states.forEach(s => { states[s[0]] = s; });
+      draw();
+      if (selected >= 0) vscode.postMessage({ type: 'info', id: selected });
+    } else if (m.type === 'info' && m.id === selected) {
+      drawDetails(m.id, m.info);
+    } else if (m.type === 'reveal') {
+      reveal(m.name);
+    } else if (m.type === 'error') {
+      $('error').textContent = m.message;
+    }
+  });
+  vscode.postMessage({ type: 'ready' });
+})();

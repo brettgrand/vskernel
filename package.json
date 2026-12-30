@@ -1,0 +1,308 @@
+{
+  "name": "vskernel",
+  "displayName": "VSKernel",
+  "description": "Edit, build, boot, and debug the Linux kernel on a VM or target board.",
+  "version": "0.0.1",
+  "publisher": "vskernel",
+  "private": true,
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Debuggers",
+    "Other"
+  ],
+  "main": "./out/src/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "VSKernel runs build scripts from the workspace."
+    },
+    "virtualWorkspaces": false
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "watch": "tsc --watch",
+    "test": "tsc && node --test out/test/*.test.js",
+    "vscode:prepublish": "rm -rf out && tsc",
+    "package": "vsce package --allow-missing-repository --skip-license -o vskernel.vsix"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "vskernel.configure",
+        "title": "Configure",
+        "category": "Kernel"
+      },
+      {
+        "command": "vskernel.build",
+        "title": "Build",
+        "category": "Kernel"
+      },
+      {
+        "command": "vskernel.buildFile",
+        "title": "Build Current File",
+        "category": "Kernel"
+      },
+      {
+        "command": "vskernel.reloadModule",
+        "title": "Rebuild and Reload Current Module",
+        "category": "Kernel"
+      },
+      {
+        "command": "vskernel.run",
+        "title": "Boot VM or Deploy to Board",
+        "category": "Kernel"
+      },
+      {
+        "command": "vskernel.debug",
+        "title": "Debug on Target",
+        "category": "Kernel"
+      },
+      {
+        "command": "vskernel.selectTree",
+        "title": "Select Kernel Tree",
+        "category": "Kernel"
+      },
+      {
+        "command": "vskernel.selectTarget",
+        "title": "Select Target",
+        "category": "Kernel"
+      },
+      {
+        "command": "vskernel.compileCommands",
+        "title": "Generate compile_commands.json",
+        "category": "Kernel"
+      },
+      {
+        "command": "vskernel.checkpatch",
+        "title": "Run checkpatch on Current File",
+        "category": "Kernel"
+      },
+      {
+        "command": "vskernel.menuconfig",
+        "title": "Open menuconfig",
+        "category": "Kernel"
+      },
+      {
+        "command": "vskernel.xconfig",
+        "title": "Open Graphical Config Editor",
+        "category": "Kernel"
+      },
+      {
+        "command": "vskernel.configureOption",
+        "title": "Configure This Option",
+        "category": "Kernel"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "vskernel.reloadModule",
+        "key": "ctrl+alt+m",
+        "when": "editorLangId == c"
+      },
+      {
+        "command": "vskernel.buildFile",
+        "key": "ctrl+alt+o",
+        "when": "editorLangId == c"
+      }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "vskernel",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    ],
+    "configuration": {
+      "title": "VSKernel",
+      "properties": {
+        "vskernel.buildDir": {
+          "type": "string",
+          "default": "",
+          "description": "Absolute path of the build output directory (make O=). Empty builds inside the source tree.",
+          "scope": "resource"
+        },
+        "vskernel.arch": {
+          "type": "string",
+          "default": "",
+          "description": "Target architecture (make ARCH=), such as arm64. Empty uses the host's.",
+          "scope": "resource"
+        },
+        "vskernel.crossCompile": {
+          "type": "string",
+          "default": "",
+          "description": "Cross-compiler prefix (make CROSS_COMPILE=), such as aarch64-linux-gnu-.",
+          "scope": "resource"
+        },
+        "vskernel.llvm": {
+          "type": "boolean",
+          "default": false,
+          "description": "Build with Clang/LLVM (make LLVM=1).",
+          "scope": "resource"
+        },
+        "vskernel.jobs": {
+          "type": "number",
+          "default": 0,
+          "description": "Parallel build jobs. 0 uses every CPU.",
+          "scope": "resource",
+          "minimum": 0
+        },
+        "vskernel.makeArgs": {
+          "type": "array",
+          "default": [],
+          "description": "Extra arguments for every make command, such as W=1.",
+          "scope": "resource",
+          "items": {
+            "type": "string"
+          }
+        },
+        "vskernel.gdbPath": {
+          "type": "string",
+          "default": "",
+          "description": "GDB program. For cross debugging, use gdb-multiarch.",
+          "scope": "resource"
+        },
+        "vskernel.bootDelay": {
+          "type": "number",
+          "default": 4,
+          "description": "Seconds to let a new VM boot before attaching the debugger.",
+          "scope": "resource",
+          "minimum": 0
+        },
+        "vskernel.checkpatch.onSave": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run checkpatch when a file is saved.",
+          "scope": "resource"
+        },
+        "vskernel.checkpatch.args": {
+          "type": "array",
+          "default": [],
+          "description": "Extra checkpatch arguments, such as --strict.",
+          "scope": "resource",
+          "items": {
+            "type": "string"
+          }
+        },
+        "vskernel.targets": {
+          "type": "array",
+          "default": [],
+          "description": "VMs and boards to run kernels on. When empty, a local virtme-ng VM is used.",
+          "scope": "resource",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "name"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "vng"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "memory": {
+                    "type": "string",
+                    "description": "Such as 4G."
+                  },
+                  "cpus": {
+                    "type": "number"
+                  },
+                  "append": {
+                    "type": "string",
+                    "description": "Extra kernel command line."
+                  },
+                  "extraArgs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Extra vng arguments."
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "name",
+                  "host"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "ssh"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "host": {
+                    "type": "string",
+                    "description": "Host, user@host, or an alias from ~/.ssh/config."
+                  },
+                  "kernelPath": {
+                    "type": "string",
+                    "description": "Where to install the kernel image on the target."
+                  },
+                  "postDeploy": {
+                    "type": "string",
+                    "description": "Command to run on the target after a deploy, such as sudo reboot."
+                  },
+                  "gdbRemote": {
+                    "type": "string",
+                    "description": "host:port, or a serial device wired to kgdb."
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "customEditors": [
+      {
+        "viewType": "vskernel.kconfig",
+        "displayName": "Kernel Configuration",
+        "selector": [
+          {
+            "filenamePattern": ".config"
+          }
+        ],
+        "priority": "option"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "vskernel.configureOption",
+          "group": "navigation@9",
+          "when": "resourceScheme == file && editorLangId =~ /^(c|cpp|makefile|plaintext)$/"
+        }
+      ]
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/vscode": "1.100",
+    "@vscode/vsce": "^4.1.1",
+    "typescript": "^5.9.3"
+  }
+}

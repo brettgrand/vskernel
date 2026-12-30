@@ -1,0 +1,134 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { test } from 'node:test';
+import { parseCheckpatch } from '../src/core/checkpatch';
+import { parseCompilerLine } from '../src/core/gcc';
+import { KconfigSession } from '../src/core/kconfig';
+import { BuildConfig, makeArgs, moduleName, moduleTarget, relativeToTree } from '../src/core/make';
+import { sq, sshDeployKernel, sshReloadModule, vngArgs } from '../src/core/target';
+import { discoverTrees, findTree, foreignObjDir, sourceVersion, staleBuild } from '../src/core/tree';
+
+function scratch(files: Record<string, string>): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vskernel-'));
+  for (const [f, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+    fs.writeFileSync(path.join(dir, f), text);
+  }
+  return dir;
+}
+
+const MAKEFILE = 'VERSION = 7\nPATCHLEVEL = 4\nSUBLEVEL = 0\nEXTRAVERSION = -rc1\nNAME = X\n';
+const cfg: BuildConfig = { tree: '/src', objDir: '/obj', jobs: 4, extraArgs: ['W=1'], arch: 'arm64', crossCompile: 'aarch64-linux-gnu-' };
+
+test('source version, with and without EXTRAVERSION', () => {
+  assert.equal(sourceVersion(MAKEFILE), '7.4.0-rc1');
+  assert.equal(sourceVersion(MAKEFILE.replace(' -rc1', '')), '7.4.0');
+});
+
+test('finds the enclosing tree', () => {
+  const t = scratch({ Kbuild: '', MAINTAINERS: '', 'scripts/checkpatch.pl': '', Makefile: '', 'mm/slub.c': '' });
+  assert.equal(findTree(path.join(t, 'mm')), t);
+  assert.equal(findTree(os.tmpdir()), undefined);
+});
+
+test('stale builds are reported', () => {
+  const at = (release: string) => scratch({ Makefile: MAKEFILE, 'include/config/kernel.release': release });
+  const check = (r: string) => { const t = at(r); return staleBuild(t, t); };
+  assert.equal(check('7.4.0-rc1-00012-gabc\n'), undefined);
+  assert.match(check('6.15.0\n')!, /6\.15\.0.*7\.4\.0-rc1/);
+  assert.ok(check('7.4.0-rc10\n'));
+});
+
+test('make arguments', () => {
+  assert.deepEqual(makeArgs(cfg, ['a.o']), ['-j4', 'O=/obj', 'ARCH=arm64', 'CROSS_COMPILE=aarch64-linux-gnu-', 'W=1', 'a.o']);
+  assert.deepEqual(makeArgs({ tree: '/s', objDir: '/s', jobs: 1, extraArgs: [] }), ['-j1']);
+});
+
+test('paths outside the tree are rejected', () => {
+  assert.equal(relativeToTree('/src', '/src/mm/slub.c'), 'mm/slub.c');
+  assert.equal(relativeToTree('/src', '/other/a.c'), undefined);
+});
+
+test('finds the module for single-file, composite, and nested sources', () => {
+  const o = scratch({
+    'drivers/net/dummy.mod': 'drivers/net/dummy.o\n',
+    'fs/foo/foo-fs.mod': 'fs/foo/super.o\nfs/foo/sub/inode.o\n',
+  });
+  assert.equal(moduleTarget(o, 'drivers/net/dummy.c'), 'drivers/net/dummy.ko');
+  assert.equal(moduleTarget(o, 'fs/foo/super.c'), 'fs/foo/foo-fs.ko');
+  assert.equal(moduleTarget(o, 'fs/foo/sub/inode.c'), 'fs/foo/foo-fs.ko');
+  assert.equal(moduleTarget(o, 'mm/slub.c'), undefined);
+  assert.equal(moduleName('fs/foo/foo-fs.ko'), 'foo_fs');
+});
+
+test('checkpatch output', () => {
+  assert.deepEqual(parseCheckpatch('/a/b.c:3: ERROR:OPEN_BRACE: open brace: bad\nnoise\n'),
+    [{ line: 3, severity: 'ERROR', type: 'OPEN_BRACE', message: 'open brace: bad' }]);
+});
+
+test('vng arguments', () => {
+  assert.deepEqual(vngArgs({ type: 'vng', name: 'v', memory: '4G', cpus: 2 }, '/obj', true),
+    ['--run', '/obj', '--memory', '4G', '--cpus', '2', '--debug', '--append', 'nokaslr']);
+});
+
+test('ssh scripts are valid shell, and quoting survives', () => {
+  const t = { type: 'ssh' as const, name: 'b', host: 'pi', kernelPath: "/boot/it's here", postDeploy: 'sudo reboot' };
+  const deploy = sshDeployKernel(t, cfg, '7.4.0');
+  for (const s of [deploy, sshReloadModule(t, '/obj/a b/foo-bar.ko')]) execFileSync('sh', ['-n', '-c', s]);
+  assert.match(deploy, /'pi:\/lib\/modules\/7\.4\.0\/'/);
+  assert.equal(execFileSync('sh', ['-c', `printf %s ${sq("a'b $x")}`]).toString(), "a'b $x");
+  assert.throws(() => sshDeployKernel({ ...t, kernelPath: undefined }, cfg, '7.4.0'), /kernelPath/);
+});
+
+test('discovers trees at, above, and inside a folder', () => {
+  const tree = (d: string) => ({ [`${d}/Kbuild`]: '', [`${d}/MAINTAINERS`]: '', [`${d}/scripts/checkpatch.pl`]: '', [`${d}/Makefile`]: '' });
+  const root = scratch({ ...tree('a'), ...tree('b'), 'other/x': '' });
+  const [a, b] = [path.join(root, 'a'), path.join(root, 'b')];
+  assert.deepEqual(discoverTrees([root]).sort(), [a, b]);
+  assert.deepEqual(discoverTrees([path.join(a, 'scripts'), a]), [a]);
+  assert.deepEqual(discoverTrees([path.join(root, 'other'), '/nonexistent']), []);
+});
+
+test('a build directory belonging to another tree is detected', () => {
+  const root = scratch({ 'a/x': '', 'b/x': '', 'obj/x': '' });
+  const at = (d: string) => path.join(root, d);
+  assert.equal(foreignObjDir(at('a'), at('obj')), undefined);
+  fs.symlinkSync(at('a'), at('obj/source'));
+  assert.equal(foreignObjDir(at('a'), at('obj')), undefined);
+  assert.equal(foreignObjDir(at('b'), at('obj')), fs.realpathSync(at('a')));
+});
+
+test('compiler output', () => {
+  const root = scratch({ 'src/mm/a.c': '', 'obj/x': '' });
+  const dirs = [path.join(root, 'obj'), path.join(root, 'src')];
+  const want = { file: path.join(root, 'src/mm/a.c'), line: 3, column: 9, severity: 'error', message: 'bad: thing' };
+  assert.deepEqual(parseCompilerLine('mm/a.c:3:9: error: bad: thing', dirs), want);
+  assert.deepEqual(parseCompilerLine('../src/mm/a.c:3:9: fatal error: bad: thing\r', dirs), want);
+  assert.equal(parseCompilerLine('mm/a.c:3:9: note: here', dirs), undefined);
+  assert.equal(parseCompilerLine('  CC      mm/a.o', dirs), undefined);
+});
+
+const { KERNEL_TREE: tree, KERNEL_OBJ: objDir = tree } = process.env;
+test('Kconfig helper agrees with .config', { skip: !tree && 'set KERNEL_TREE to run' }, async () => {
+  const dotConfig = fs.readFileSync(path.join(objDir!, '.config'), 'utf8');
+  const s = await KconfigSession.start({ tree: tree!, objDir: objDir!, jobs: 1, extraArgs: [] }, path.resolve('helper/kconfig.c'));
+  try {
+    const value = (name: string) => s.states[s.nodes.findIndex(n => n.name === name)]?.[1];
+    for (const [, name, want] of dotConfig.matchAll(/^CONFIG_(\w+)=([ymn]|\d+)$/gm)) assert.equal(value(name), want, name);
+    const fresh = structuredClone(s.states);
+    const id = s.nodes.findIndex((n, i) => n.type === 'tristate' && !n.radio && s.states[i][2] && s.states[i][3] === 7 && s.states[i][1] === 'n');
+    await s.set(id, 'm');
+    assert.equal(s.states[id][1], 'm');
+    assert.equal(s.changed, true);
+    const log = s.nodes.findIndex(n => n.name === 'LOG_BUF_SHIFT');
+    await assert.rejects(s.set(log, '9999'), /not allowed/);
+    await s.load();
+    assert.deepEqual(s.states, fresh);
+  } finally {
+    s.dispose();
+  }
+  assert.equal(fs.readFileSync(path.join(objDir!, '.config'), 'utf8'), dotConfig);
+});
