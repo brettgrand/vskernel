@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { checkpatchArgs, parseCheckpatch } from './core/checkpatch';
 import { gdbConfig } from './core/debug';
+import { CompileCommand, dryRunArgs, parseDryRun, planDir, prepareArgs, sourceFiles } from './core/files';
 import { CompilerMessage, parseCompilerLine } from './core/gcc';
 import { findOption } from './core/options';
 import { BuildConfig, isArm64Config, makeArgs, moduleTarget, objectTarget, relativeToTree } from './core/make';
@@ -18,6 +19,7 @@ import { KernelView, showMenu } from './menu';
 const DEFAULT_TARGET: Target = { type: 'vng', name: 'Local VM' };
 
 let state: vscode.Memento;
+let extensionPath: string;
 let diagnostics: vscode.DiagnosticCollection;
 let log: vscode.LogOutputChannel;
 let compilerDiagnostics: vscode.DiagnosticCollection;
@@ -283,12 +285,44 @@ async function buildFile() {
   await make(c, `Build ${path.basename(rel)}`, [objectTarget(rel)!]);
 }
 
+/** The commands that compile the kernel with its current config. Needs no build unless building in the tree. */
+async function planBuild(c: BuildConfig): Promise<CompileCommand[]> {
+  await ensureConfig(c);
+  if (c.objDir === c.tree) {
+    // The kernel refuses a second build directory for such a tree, so read what the last build left.
+    const out = path.join(c.tree, 'compile_commands.json');
+    if (!await runTask(c, 'Read build commands', 'python3', ['scripts/clang-tools/gen_compile_commands.py', '-d', c.tree, '-o', out])) {
+      throw new UserError('Could not read the build commands. Build the kernel first, or set vskernel.buildDir to a separate directory.');
+    }
+    return JSON.parse(fs.readFileSync(out, 'utf8'));
+  }
+  const dir = planDir(c.objDir);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.copyFileSync(path.join(c.objDir, '.config'), path.join(dir, '.config'));
+  if (!await runTask(c, 'Prepare file list', 'make', prepareArgs(c))) {
+    throw new UserError('Could not prepare the file list. See the terminal for the reason.');
+  }
+  const output = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'Listing kernel files' },
+    () => new Promise<string>(resolve => execFile('make', dryRunArgs(c), { cwd: c.tree, maxBuffer: 1 << 30 }, (_e, stdout) => resolve(stdout))));
+  const commands = parseDryRun(output, dir);
+  if (!commands.length) throw new UserError('Make did not list any files for this config.');
+  return commands;
+}
+
+async function listFiles() {
+  const c = await buildConfig();
+  const files = sourceFiles(await planBuild(c));
+  const out = path.join(c.objDir, '.vskernel', 'files.txt');
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  fs.writeFileSync(out, files.join('\n') + '\n');
+  await vscode.window.showTextDocument(vscode.Uri.file(out));
+  vscode.window.showInformationMessage(`This config compiles ${files.length} source files.`);
+}
+
 async function compileCommands() {
   const c = await buildConfig();
   const out = path.join(c.tree, 'compile_commands.json');
-  const ok = await runTask(c, 'Generate compile_commands.json', 'python3',
-    ['scripts/clang-tools/gen_compile_commands.py', '-d', c.objDir, '-o', out]);
-  if (!ok) throw new UserError('Could not generate compile_commands.json. Build the kernel first.');
+  fs.writeFileSync(out, JSON.stringify(await planBuild(c), null, 1));
   const cpp = vscode.workspace.getConfiguration('C_Cpp');
   if (vscode.extensions.getExtension('ms-vscode.cpptools') && !cpp.get<string>('default.compileCommands')) {
     const pick = await vscode.window.showInformationMessage(
@@ -484,7 +518,8 @@ async function debug() {
   // Software breakpoints only work once the kernel has set up its page tables.
   if (t.type === 'vng') await waitForVm('booted');
   await vscode.debug.startDebugging(vscode.workspace.workspaceFolders?.[0],
-    gdbConfig(`Kernel: ${t.name}`, c.tree, c.objDir, remote, settings().get<string>('gdbPath') || 'gdb'));
+    gdbConfig(`Kernel: ${t.name}`, c.tree, c.objDir, remote, settings().get<string>('gdbPath') || 'gdb',
+      path.join(extensionPath, 'helper', 'modules.py')));
 }
 
 /** The build that a .config file belongs to. */
@@ -542,6 +577,7 @@ async function xconfig() {
 
 export function activate(context: vscode.ExtensionContext) {
   state = context.workspaceState;
+  extensionPath = context.extensionPath;
   log = vscode.window.createOutputChannel('VSKernel', { log: true });
   diagnostics = vscode.languages.createDiagnosticCollection('checkpatch');
   compilerDiagnostics = vscode.languages.createDiagnosticCollection('vskernel-gcc');
@@ -564,7 +600,7 @@ export function activate(context: vscode.ExtensionContext) {
   refreshStatus();
 
   const commands: Record<string, () => unknown> = {
-    build, buildFile, compileCommands, checkpatch: checkpatchActive, selectTree, selectTarget, run, reloadModule, debug, menuconfig, xconfig,
+    build, buildFile, compileCommands, listFiles, checkpatch: checkpatchActive, selectTree, selectTarget, run, reloadModule, debug, menuconfig, xconfig,
     configure: () => configure(), configureOption, menu: showMenu,
   };
   for (const [name, fn] of Object.entries(commands)) {

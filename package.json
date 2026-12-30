@@ -82,6 +82,11 @@
         "category": "Kernel"
       },
       {
+        "command": "vskernel.listFiles",
+        "title": "List Files in This Config",
+        "category": "Kernel"
+      },
+      {
         "command": "vskernel.compileCommands",
         "title": "Generate compile_commands.json",
         "category": "Kernel"

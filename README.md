@@ -45,7 +45,8 @@ All commands are in the Command Palette under **Kernel**.
 | Debug on Target | Attaches GDB, booting the VM first if needed. |
 | Select Kernel Tree | Chooses which source tree to use. Also in the status bar. |
 | Select Target | Switches between VMs and boards. Also in the status bar. |
-| Generate compile_commands.json | Sets up code navigation. |
+| Generate compile_commands.json | Sets up code navigation and tools such as `clangd`. Needs a config, but no build. |
+| List Files in This Config | Lists the source files that the current config compiles, without building. The list is saved as `.vskernel/files.txt` in the build directory, ready for `cscope -i`. |
 | Run checkpatch on Current File | Shows style problems in the editor. |
 | Open Graphical Config Editor | Edits the kernel configuration in a separate window (`make xconfig`). Needs the Qt development packages, such as `qt6-base-dev`. |
 | Open menuconfig | Edits the kernel configuration in an editor tab, as text. |
@@ -129,15 +130,23 @@ Linux 6.8 and 7.4.
 
 The **Small VM Config** option boots quickly in a VM and is ready for debugging.
 To debug with your own config, enable
-`CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT` and `CONFIG_GDB_SCRIPTS`. The latter
-adds GDB commands such as `lx-symbols`, which loads symbols for modules. Type
-them in the Debug Console as `-exec lx-symbols`.
+`CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT`, `CONFIG_GDB_SCRIPTS` and
+`CONFIG_KALLSYMS`.
+
+Breakpoints in modules work without extra steps. Set them before or after the
+module is loaded, including in its `__init` function, and they keep working when
+the module is reloaded.
+
+`CONFIG_GDB_SCRIPTS` also adds GDB commands such as `lx-ps` and `lx-dmesg`. Type
+them in the Debug Console as `-exec lx-ps`.
 
 ## Limitations
 
 - Only one VM can run with debugging at a time, because `vng` always uses port 1234.
 - The debugger attaches after boot, so early boot code cannot be debugged yet.
 - Reloading uses `insmod`, so load a module's dependencies first.
+- The file list leaves out headers, files made by the build, and x86 boot code.
+  If you build inside the source tree, it needs a finished build.
 - Device trees are deployed only to the Raspberry Pi 4.
 - Kernel modules on the Pi are kept until you delete them from `/lib/modules`.
 

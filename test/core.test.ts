@@ -3,8 +3,9 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { parseCheckpatch } from '../src/core/checkpatch';
+import { parseDryRun, sourceFiles } from '../src/core/files';
 import { parseCompilerLine } from '../src/core/gcc';
 import { KconfigSession } from '../src/core/kconfig';
 import { BuildConfig, makeArgs, moduleName, moduleTarget, relativeToTree } from '../src/core/make';
@@ -12,8 +13,12 @@ import { piDeploy, piInstall, piMissingOptions, piPreflight } from '../src/core/
 import { sq, sshDeployKernel, sshReloadModule, vngArgs } from '../src/core/target';
 import { discoverTrees, findTree, foreignObjDir, sourceVersion, staleBuild } from '../src/core/tree';
 
+const made: string[] = [];
+after(() => made.forEach(d => fs.rmSync(d, { recursive: true, force: true })));
+
 function scratch(files: Record<string, string>): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vskernel-'));
+  made.push(dir);
   for (const [f, text] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
     fs.writeFileSync(path.join(dir, f), text);
@@ -140,4 +145,16 @@ test('Kconfig helper agrees with .config', { skip: !tree && 'set KERNEL_TREE to 
     s.dispose();
   }
   assert.equal(fs.readFileSync(path.join(objDir!, '.config'), 'utf8'), dotConfig);
+});
+
+test('compile commands from a dry run', () => {
+  const dir = scratch({ 'tree/mm/a.c': '', 'obj/x': '' });
+  const obj = path.join(dir, 'obj');
+  const line = (o: string, c: string) => `set -e;  echo '  CC      ${o}';   trap 'rm -f ${o}; kill -s HUP $$' HUP; gcc -DX='"a\\#b"' -c -o ${o} ${c}; ./tools/objtool/objtool ${o}; ./scripts/basic/fixdep .d ${o} 'gcc -DX='\\''"a"'\\'' -c -o ${o} ${c}; objtool' > .cmd`;
+  const got = parseDryRun([
+    line('mm/a.o', '../tree/mm/a.c'), line('lib/gen.o', 'lib/gen.c'), line('scripts/mod/empty.o', '../tree/scripts/mod/empty.c'), 'echo done',
+  ].join('\n'), obj);
+  assert.deepEqual(got.map(c => c.file), [path.join(dir, 'tree/mm/a.c'), path.join(obj, 'lib/gen.c')]);
+  assert.equal(got[0].command, `gcc -DX='"a#b"' -c -o mm/a.o ../tree/mm/a.c`);
+  assert.deepEqual(sourceFiles(got), [path.join(dir, 'tree/mm/a.c')]);
 });
