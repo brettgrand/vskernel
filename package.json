@@ -3,6 +3,7 @@
   "displayName": "VSKernel",
   "description": "Edit, build, boot, and debug the Linux kernel on a VM or target board.",
   "version": "0.0.1",
+  "license": "GPL-2.0-only",
   "publisher": "vskernel",
   "private": true,
   "engines": {
@@ -32,7 +33,7 @@
     "watch": "tsc --watch",
     "test": "tsc && node --test out/test/*.test.js",
     "vscode:prepublish": "rm -rf out && tsc",
-    "package": "vsce package --allow-missing-repository --skip-license -o vskernel.vsix"
+    "package": "vsce package --allow-missing-repository -o vskernel.vsix"
   },
   "contributes": {
     "commands": [

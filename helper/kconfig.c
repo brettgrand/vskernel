@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * JSON front end to the kernel's own Kconfig code.
  *

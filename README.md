@@ -106,3 +106,7 @@ To also test the Kconfig helper, name a kernel tree and a build directory that
 has a `.config`. The test does not change the `.config`.
 
     KERNEL_TREE=~/linux KERNEL_OBJ=~/build npm test
+
+## License
+
+GPL-2.0-only, the same license as the Linux kernel. See the LICENSE file.
