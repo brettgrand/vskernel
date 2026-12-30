@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, test } from 'node:test';
 import { parseCheckpatch } from '../src/core/checkpatch';
-import { parseDryRun, sourceFiles } from '../src/core/files';
+import { parseDryRun, planSource, setUpPlan, sourceFiles } from '../src/core/files';
 import { parseCompilerLine } from '../src/core/gcc';
 import { KconfigSession } from '../src/core/kconfig';
 import { BuildConfig, makeArgs, moduleName, moduleTarget, relativeToTree } from '../src/core/make';
@@ -157,4 +157,19 @@ test('compile commands from a dry run', () => {
   assert.deepEqual(got.map(c => c.file), [path.join(dir, 'tree/mm/a.c'), path.join(obj, 'lib/gen.c')]);
   assert.equal(got[0].command, `gcc -DX='"a#b"' -c -o mm/a.o ../tree/mm/a.c`);
   assert.deepEqual(sourceFiles(got), [path.join(dir, 'tree/mm/a.c')]);
+});
+
+test('view of a source tree that is also built in', () => {
+  const dir = scratch({
+    '.config': 'X', 'Makefile': '', 'mm/a.c': '', 'include/linux/a.h': '', 'include/config/auto.conf': '', 'include/generated/b.h': '',
+    'arch/x86/include/generated/c.h': '', 'arch/x86/include/asm/d.h': '', 'arch/x86/Makefile': '', 'arch/arm/Makefile': '',
+  });
+  const c = { ...cfg, tree: dir, objDir: dir };
+  setUpPlan(c);
+  setUpPlan(c); // Refreshing must leave the tree itself alone.
+  const view = (f: string) => fs.existsSync(path.join(planSource(c), f));
+  for (const f of ['Makefile', 'mm/a.c', 'include/linux/a.h', 'arch/x86/include/asm/d.h', 'arch/x86/Makefile', 'arch/arm/Makefile']) assert.ok(view(f), f);
+  for (const f of ['.config', 'include/config', 'include/generated', 'arch/x86/include/generated']) assert.ok(!view(f), f);
+  for (const f of ['.config', 'mm/a.c', 'include/generated/b.h', 'arch/x86/include/generated/c.h']) assert.ok(fs.existsSync(path.join(dir, f)), f);
+  assert.equal(planSource(cfg), cfg.tree);
 });

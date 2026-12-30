@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { checkpatchArgs, parseCheckpatch } from './core/checkpatch';
 import { gdbConfig } from './core/debug';
-import { CompileCommand, dryRunArgs, parseDryRun, planDir, prepareArgs, sourceFiles } from './core/files';
+import { CompileCommand, dryRunArgs, planCommands, planSource, prepareArgs, setUpPlan, sourceFiles } from './core/files';
 import { CompilerMessage, parseCompilerLine } from './core/gcc';
 import { findOption } from './core/options';
 import { BuildConfig, isArm64Config, makeArgs, moduleTarget, objectTarget, relativeToTree } from './core/make';
@@ -151,9 +151,9 @@ function refreshStatus() {
 }
 
 /** Run a program as a task, resolving to whether it succeeded. */
-async function runTask(c: BuildConfig, name: string, cmd: string, args: string[]): Promise<boolean> {
+async function runTask(c: BuildConfig, name: string, cmd: string, args: string[], cwd = c.tree): Promise<boolean> {
   const task = new vscode.Task({ type: 'vskernel', name }, vscode.TaskScope.Workspace, name, 'vskernel',
-    new vscode.ProcessExecution(cmd, args, { cwd: c.tree }));
+    new vscode.ProcessExecution(cmd, args, { cwd }));
   task.presentationOptions = { clear: true, panel: vscode.TaskPanelKind.Dedicated };
   return new Promise((resolve, reject) => {
     let execution: vscode.TaskExecution | undefined;
@@ -285,26 +285,17 @@ async function buildFile() {
   await make(c, `Build ${path.basename(rel)}`, [objectTarget(rel)!]);
 }
 
-/** The commands that compile the kernel with its current config. Needs no build unless building in the tree. */
+/** The commands that compile the kernel with its current config. Needs no build. */
 async function planBuild(c: BuildConfig): Promise<CompileCommand[]> {
   await ensureConfig(c);
-  if (c.objDir === c.tree) {
-    // The kernel refuses a second build directory for such a tree, so read what the last build left.
-    const out = path.join(c.tree, 'compile_commands.json');
-    if (!await runTask(c, 'Read build commands', 'python3', ['scripts/clang-tools/gen_compile_commands.py', '-d', c.tree, '-o', out])) {
-      throw new UserError('Could not read the build commands. Build the kernel first, or set vskernel.buildDir to a separate directory.');
-    }
-    return JSON.parse(fs.readFileSync(out, 'utf8'));
-  }
-  const dir = planDir(c.objDir);
-  fs.mkdirSync(dir, { recursive: true });
-  fs.copyFileSync(path.join(c.objDir, '.config'), path.join(dir, '.config'));
-  if (!await runTask(c, 'Prepare file list', 'make', prepareArgs(c))) {
+  setUpPlan(c);
+  const cwd = planSource(c);
+  if (!await runTask(c, 'Prepare file list', 'make', prepareArgs(c), cwd)) {
     throw new UserError('Could not prepare the file list. See the terminal for the reason.');
   }
   const output = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'Listing kernel files' },
-    () => new Promise<string>(resolve => execFile('make', dryRunArgs(c), { cwd: c.tree, maxBuffer: 1 << 30 }, (_e, stdout) => resolve(stdout))));
-  const commands = parseDryRun(output, dir);
+    () => new Promise<string>(resolve => execFile('make', dryRunArgs(c), { cwd, maxBuffer: 1 << 30 }, (_e, stdout) => resolve(stdout))));
+  const commands = planCommands(output, c);
   if (!commands.length) throw new UserError('Make did not list any files for this config.');
   return commands;
 }

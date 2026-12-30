@@ -146,7 +146,6 @@ them in the Debug Console as `-exec lx-ps`.
 - The debugger attaches after boot, so early boot code cannot be debugged yet.
 - Reloading uses `insmod`, so load a module's dependencies first.
 - The file list leaves out headers, files made by the build, and x86 boot code.
-  If you build inside the source tree, it needs a finished build.
 - Device trees are deployed only to the Raspberry Pi 4.
 - Kernel modules on the Pi are kept until you delete them from `/lib/modules`.
 
