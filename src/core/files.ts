@@ -99,6 +99,28 @@ export function parseDryRun(output: string, directory: string): CompileCommand[]
   return [...found.values()];
 }
 
+/**
+ * Stand-ins for GCC features that Microsoft's C/C++ extension does not know,
+ * although it claims to be a GCC that has them. Compilers skip all of it.
+ */
+const EDITOR_HEADER = `/* Made by VSKernel for the C/C++ extension. Not used in builds. */
+#ifdef __INTELLISENSE__
+#define __typeof_unqual__(x) __typeof__(x)
+#define __seg_fs
+#define __seg_gs
+#endif
+`;
+
+/** Write compile_commands.json for use in editors, and return its path. */
+export function writeCompileCommands(commands: CompileCommand[], c: BuildConfig): string {
+  const header = path.join(c.objDir, '.vskernel', 'editor.h');
+  fs.mkdirSync(path.dirname(header), { recursive: true });
+  fs.writeFileSync(header, EDITOR_HEADER);
+  const out = path.join(c.tree, 'compile_commands.json');
+  fs.writeFileSync(out, JSON.stringify(commands.map(x => ({ ...x, command: x.command.replace(' -c -o ', () => ` -include ${header} -c -o `) })), null, 1));
+  return out;
+}
+
 /** The existing source files among `commands`, sorted. Others are made by the build. */
 export function sourceFiles(commands: CompileCommand[]): string[] {
   return [...new Set(commands.map(c => path.resolve(c.directory, c.file)))].filter(f => fs.existsSync(f)).sort();

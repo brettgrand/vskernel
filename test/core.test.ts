@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, test } from 'node:test';
 import { parseCheckpatch } from '../src/core/checkpatch';
-import { changes, configValues, fileKinds, FileLists, leftOut, parseDryRun, planDir, planSource, setUpPlan, sourceFiles } from '../src/core/files';
+import { changes, configValues, fileKinds, FileLists, leftOut, parseDryRun, planDir, planSource, setUpPlan, sourceFiles, writeCompileCommands } from '../src/core/files';
 import { parseCompilerLine } from '../src/core/gcc';
 import { KconfigSession } from '../src/core/kconfig';
 import { BuildConfig, makeArgs, moduleName, moduleTarget, relativeToTree } from '../src/core/make';
@@ -223,6 +223,18 @@ test('file lists are remembered until a Makefile changes, and can be stopped', a
   stop.abort();
   await assert.rejects(stopped, /Stopped/);
   assert.equal((await lists.get('', on)).kinds.size, 1);
+});
+
+test('compile commands for editors mean the same to a compiler', () => {
+  const tree = scratch({ 'a.c': '__typeof_unqual__(int) x;\n' });
+  const c = { ...cfg, tree, objDir: tree };
+  const [got] = JSON.parse(fs.readFileSync(writeCompileCommands([{ directory: tree, file: path.join(tree, 'a.c'), command: 'gcc -E -P -c -o a.i a.c' }], c), 'utf8'));
+  const output = (define: string) => {
+    execFileSync('sh', ['-c', got.command.replace('gcc', `gcc ${define}`)], { cwd: got.directory });
+    return fs.readFileSync(path.join(tree, 'a.i'), 'utf8').trim();
+  };
+  assert.equal(output(''), '__typeof_unqual__(int) x;');
+  assert.equal(output('-D__INTELLISENSE__'), '__typeof__(int) x;');
 });
 
 test('view of a source tree that is also built in', () => {

@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { checkpatchArgs, parseCheckpatch } from './core/checkpatch';
 import { gdbConfig } from './core/debug';
-import { CompileCommand, dryRunArgs, planCommands, planSource, prepareArgs, setUpPlan, sourceFiles, withPlan } from './core/files';
+import { CompileCommand, dryRunArgs, planCommands, planSource, prepareArgs, setUpPlan, sourceFiles, withPlan, writeCompileCommands } from './core/files';
 import { CompilerMessage, parseCompilerLine } from './core/gcc';
 import { findOption } from './core/options';
 import { BuildConfig, isArm64Config, makeArgs, moduleTarget, objectTarget, relativeToTree } from './core/make';
@@ -332,13 +332,17 @@ async function listFiles() {
 
 async function compileCommands() {
   const c = await buildConfig();
-  const out = path.join(c.tree, 'compile_commands.json');
-  fs.writeFileSync(out, JSON.stringify(await planBuild(c), null, 1));
+  const out = writeCompileCommands(await planBuild(c), c);
   const cpp = vscode.workspace.getConfiguration('C_Cpp');
-  if (vscode.extensions.getExtension('ms-vscode.cpptools') && !cpp.get<string>('default.compileCommands')) {
+  // Either one path or a list, which is [""] when nothing is set.
+  const inUse = [cpp.get<string | string[]>('default.compileCommands') ?? ''].flat().some(Boolean);
+  if (vscode.extensions.getExtension('ms-vscode.cpptools') && !inUse) {
     const pick = await vscode.window.showInformationMessage(
       'Use compile_commands.json for C/C++ IntelliSense in this workspace?', 'Use It');
-    if (pick) await cpp.update('default.compileCommands', out, vscode.ConfigurationTarget.Workspace);
+    if (pick) {
+      await cpp.update('default.compileCommands', out, vscode.ConfigurationTarget.Workspace);
+      void vscode.window.showInformationMessage('The C/C++ extension now uses the kernel\'s compiler settings. It needs a few minutes to take them in, and may show false errors until then.');
+    }
   }
 }
 
