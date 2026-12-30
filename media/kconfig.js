@@ -76,6 +76,7 @@
       const input = el('input', { type: 'text', value: value(id), disabled: !visible(id) || !allowed(id) });
       input.setAttribute('aria-label', label(id));
       input.dataset.key = `${id}:text`;
+      input.oninput = () => vscode.postMessage({ type: 'draft', id, value: input.value });
       input.onchange = () => set(id, input.value);
       box.append(input);
     }

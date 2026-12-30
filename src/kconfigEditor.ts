@@ -11,6 +11,8 @@ class ConfigDocument implements vscode.CustomDocument {
   /** Modification time of .config when last read or written, to notice outside changes. */
   mtime = 0;
   dirty = false;
+  /** Text being typed that has not been applied yet. */
+  draft?: { id: number; value: string };
   readonly panels = new Set<vscode.WebviewPanel>();
   /** Option to show once the page has loaded. */
   reveal?: string;
@@ -30,6 +32,7 @@ class ConfigDocument implements vscode.CustomDocument {
     this.touch();
     const { states } = await this.session.load();
     this.dirty = false;
+    this.draft = undefined;
     this.post({ type: 'update', states });
   }
 
@@ -123,14 +126,14 @@ export class KconfigEditor implements vscode.CustomEditorProvider<ConfigDocument
         doc.reveal = undefined;
         break;
       case 'set':
-        try {
-          this.changed(doc, await doc.session.set(m.id, m.value));
-        } catch (e) {
-          // Put the control back to the real value.
-          doc.post({ type: 'update', states: [doc.session.states[m.id]] });
-          const { range } = await doc.session.info(m.id);
-          throw range ? new Error(`Enter a value from ${range.join(' to ')}.`) : e;
-        }
+        doc.draft = undefined;
+        await this.set(doc, m.id, m.value);
+        break;
+      case 'draft':
+        // Counts as a change right away, so that saving is possible and applies it.
+        doc.draft = { id: m.id, value: m.value };
+        doc.dirty = true;
+        this.changes.fire({ document: doc });
         break;
       case 'info':
         await panel.webview.postMessage({ type: 'info', id: m.id, info: await doc.session.info(m.id) });
@@ -142,6 +145,17 @@ export class KconfigEditor implements vscode.CustomEditorProvider<ConfigDocument
           { selection: new vscode.Range(at, at), viewColumn: vscode.ViewColumn.Beside });
         break;
       }
+    }
+  }
+
+  private async set(doc: ConfigDocument, id: number, value: string) {
+    try {
+      this.changed(doc, await doc.session.set(id, value));
+    } catch (e) {
+      // Put the control back to the real value.
+      doc.post({ type: 'update', states: [doc.session.states[id]] });
+      const { range } = await doc.session.info(id);
+      throw range ? new Error(`Enter a value from ${range.join(' to ')}.`) : e;
     }
   }
 
@@ -158,6 +172,16 @@ export class KconfigEditor implements vscode.CustomEditorProvider<ConfigDocument
       const pick = await vscode.window.showWarningMessage('.config was changed by another program since it was opened here.',
         { modal: true, detail: 'Overwriting discards those changes. To keep them, cancel and run File: Revert File.' }, 'Overwrite');
       if (!pick) throw new vscode.CancellationError();
+    }
+    if (doc.draft) {
+      const { id, value } = doc.draft;
+      doc.draft = undefined;
+      try {
+        await this.set(doc, id, value);
+      } catch (e) {
+        doc.post({ type: 'error', message: `Not saved. ${(e as Error).message}` });
+        throw e;
+      }
     }
     const { states } = await doc.session.save();
     doc.touch();
