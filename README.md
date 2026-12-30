@@ -2,6 +2,16 @@
 
 Edit, build, boot, and debug the Linux kernel from VS Code, on a VM or a target board.
 
+## Status
+
+This is an early version. Building single files, booting VMs, reloading modules,
+debugging, and the configuration editor have been tested on x86-64 Ubuntu, with
+VS Code 1.135 and Linux 7.4. The configuration editor and single-file builds
+have also been tested with Linux 6.8.
+
+**Deploying to boards and cross-compiling have not been tested.** Deploying
+overwrites the kernel image at `kernelPath`, so keep another way to boot the board.
+
 ## Requirements
 
 - `make`, a compiler, `python3`, and `perl`
