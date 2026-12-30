@@ -8,6 +8,7 @@ import { parseCheckpatch } from '../src/core/checkpatch';
 import { parseCompilerLine } from '../src/core/gcc';
 import { KconfigSession } from '../src/core/kconfig';
 import { BuildConfig, makeArgs, moduleName, moduleTarget, relativeToTree } from '../src/core/make';
+import { piDeploy, piInstall, piMissingOptions, piPreflight } from '../src/core/pi';
 import { sq, sshDeployKernel, sshReloadModule, vngArgs } from '../src/core/target';
 import { discoverTrees, findTree, foreignObjDir, sourceVersion, staleBuild } from '../src/core/tree';
 
@@ -71,7 +72,7 @@ test('checkpatch output', () => {
 
 test('vng arguments', () => {
   assert.deepEqual(vngArgs({ type: 'vng', name: 'v', memory: '4G', cpus: 2 }, '/obj', true),
-    ['--run', '/obj', '--memory', '4G', '--cpus', '2', '--debug', '--append', 'nokaslr']);
+    ['--run', '/obj', '--rwdir=/obj/.vskernel/vm', '--shell', '/obj/.vskernel/vm/shell', '--memory', '4G', '--cpus', '2', '--debug', '--append', 'nokaslr']);
 });
 
 test('ssh scripts are valid shell, and quoting survives', () => {
@@ -109,6 +110,14 @@ test('compiler output', () => {
   assert.deepEqual(parseCompilerLine('../src/mm/a.c:3:9: fatal error: bad: thing\r', dirs), want);
   assert.equal(parseCompilerLine('mm/a.c:3:9: note: here', dirs), undefined);
   assert.equal(parseCompilerLine('  CC      mm/a.o', dirs), undefined);
+});
+
+test('Pi scripts are valid shell and never write config.txt', () => {
+  const deploy = piDeploy({ type: 'rpi4', name: 'p', host: "me@pi" }, cfg, '7.4.0-vskernel+');
+  for (const s of [deploy, piPreflight('7.4.0'), piInstall('7.4.0')]) execFileSync('sh', ['-n', '-c', s]);
+  for (const l of piInstall('7.4.0').split('\n')) assert.doesNotMatch(l, /(tee|cp|mv|rm) .*\/config\.txt/);
+  assert.throws(() => piDeploy({ type: 'rpi4', name: 'p', host: 'pi' }, cfg, '7.4; rm -rf /'), /Unexpected/);
+  assert.deepEqual(piMissingOptions('CONFIG_ARM64=y\nCONFIG_EXT4_FS=m\nCONFIG_MMC_BLOCK=y\n'), ['MMC_SDHCI_IPROC', 'EXT4_FS']);
 });
 
 const { KERNEL_TREE: tree, KERNEL_OBJ: objDir = tree } = process.env;

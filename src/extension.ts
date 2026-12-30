@@ -8,10 +8,12 @@ import { checkpatchArgs, parseCheckpatch } from './core/checkpatch';
 import { gdbConfig } from './core/debug';
 import { CompilerMessage, parseCompilerLine } from './core/gcc';
 import { findOption } from './core/options';
-import { BuildConfig, makeArgs, moduleTarget, objectTarget, relativeToTree } from './core/make';
-import { SshTarget, Target, VNG_GDB, VngTarget, sshDeployKernel, sshReloadModule, vngArgs, vngReloadModule } from './core/target';
+import { BuildConfig, isArm64Config, makeArgs, moduleTarget, objectTarget, relativeToTree } from './core/make';
+import { PI_CROSS_COMPILE, piConfigArgs, piDefconfig, piDeploy, piMissingOptions } from './core/pi';
+import { Rpi4Target, SshTarget, Target, VNG_GDB, VngTarget, sq, sshDeployKernel, sshReloadModule, vmFiles, vmShell, vngArgs, vngReloadModule } from './core/target';
 import { builtRelease, discoverTrees, findTree, foreignObjDir, isKernelTree, staleBuild, treeVersion } from './core/tree';
 import { KconfigEditor, VIEW_TYPE } from './kconfigEditor';
+import { KernelView, showMenu } from './menu';
 
 const DEFAULT_TARGET: Target = { type: 'vng', name: 'Local VM' };
 
@@ -20,6 +22,8 @@ let diagnostics: vscode.DiagnosticCollection;
 let log: vscode.LogOutputChannel;
 let compilerDiagnostics: vscode.DiagnosticCollection;
 let kconfigEditor: KconfigEditor;
+let kernelView: KernelView;
+let menuStatus: vscode.StatusBarItem;
 let treeStatus: vscode.StatusBarItem;
 let targetStatus: vscode.StatusBarItem;
 /** The running VM. There is only one, because vng's debug port is fixed. */
@@ -85,21 +89,30 @@ class Cancelled extends Error {}
 async function buildConfig(): Promise<BuildConfig> {
   const tree = currentTree() ?? await selectTree();
   if (!tree) throw new Cancelled();
-  return configFor(tree);
+  const c = configFor(tree);
+  const forArm = isArm64Config(path.join(c.objDir, '.config'));
+  const wantArm = c.arch === 'arm64' || (!c.arch && process.arch === 'arm64');
+  if (forArm !== undefined && forArm !== wantArm && (!c.arch || ['arm64', 'x86', 'x86_64'].includes(c.arch))) {
+    throw new UserError(`${c.objDir} is configured for a different processor than "${currentTarget().name}" has. Set a separate buildDir for that target.`);
+  }
+  return c;
 }
 
-/** Settings for building `tree`, into `buildDir` if given. */
+/** Settings for building `tree` for the current target, or for the existing build in `buildDir`. */
 function configFor(tree: string, buildDir?: string): BuildConfig {
   const s = settings(tree);
-  const objDir = buildDir ?? s.get<string>('buildDir', '').replace(/^~(?=\/)/, os.homedir());
-  if (objDir && !path.isAbsolute(objDir)) throw new UserError('vskernel.buildDir must be an absolute path.');
+  const t = currentTarget();
+  const arm = buildDir ? isArm64Config(path.join(buildDir, '.config')) : t.type === 'rpi4';
+  const cross = arm && process.arch !== 'arm64' ? PI_CROSS_COMPILE : undefined;
+  const objDir = (buildDir ?? ((t.type === 'rpi4' && t.buildDir) || s.get<string>('buildDir', ''))).replace(/^~(?=\/)/, os.homedir());
+  if (objDir && !path.isAbsolute(objDir)) throw new UserError('buildDir must be an absolute path.');
   const foreign = objDir && foreignObjDir(tree, objDir);
   if (foreign) throw new UserError(`${objDir} holds a build of ${foreign}. Set a different vskernel.buildDir for ${tree}.`);
   return {
     tree,
     objDir: objDir || tree,
-    arch: s.get<string>('arch') || undefined,
-    crossCompile: s.get<string>('crossCompile') || undefined,
+    arch: arm ? 'arm64' : s.get<string>('arch') || undefined,
+    crossCompile: s.get<string>('crossCompile') || cross,
     llvm: s.get<boolean>('llvm'),
     jobs: s.get<number>('jobs') || os.cpus().length,
     extraArgs: s.get<string[]>('makeArgs', []),
@@ -117,15 +130,18 @@ function currentTarget(): Target {
 }
 
 function refreshStatus() {
+  kernelView.refresh();
   const tree = currentTree();
   const several = !tree && workspaceTrees().length > 1;
   if (!tree && !several) {
+    menuStatus.hide();
     treeStatus.hide();
     targetStatus.hide();
     return;
   }
   treeStatus.text = tree ? `$(repo) ${path.basename(tree)} ${treeVersion(tree) ?? ''}` : '$(repo) Select Kernel Tree';
   treeStatus.tooltip = tree ? `Kernel tree: ${tree}` : 'Several kernel trees are open';
+  menuStatus.show();
   treeStatus.show();
   targetStatus.show();
   const t = currentTarget();
@@ -206,17 +222,34 @@ async function runMake(c: BuildConfig, name: string, targets: string[]): Promise
 
 /** Make sure a fresh tree has a .config, asking how to create one. */
 async function ensureConfig(c: BuildConfig) {
+  if (c.crossCompile && !c.llvm && !await commandExists(`${c.crossCompile}gcc`)) {
+    throw new UserError(`${c.crossCompile}gcc is not installed. On Ubuntu or Debian, run: sudo apt install gcc-${c.crossCompile.replace(/-$/, '')}`);
+  }
   if (fs.existsSync(path.join(c.objDir, '.config'))) return;
   const vmConfig = 'Small VM Config';
+  const piConfig = 'Raspberry Pi 4 Config';
+  const forPi = currentTarget().type === 'rpi4';
   const pick = await vscode.window.showInformationMessage(`${c.objDir} has no .config yet. Create one?`,
-    ...(c.arch ? [] : [vmConfig]), 'Default Config', 'menuconfig');
+    ...(forPi ? [piConfig] : c.arch ? [] : [vmConfig]), 'Default Config', 'menuconfig');
   if (!pick) throw new Cancelled();
   if (pick === 'menuconfig') {
     await menuconfig();
     throw new Cancelled();
   }
   if (pick === vmConfig) await createVmConfig(c);
+  else if (pick === piConfig) await createPiConfig(c);
   else if (!await runMake(c, 'Create config', ['defconfig'])) throw new UserError('Could not create .config.');
+}
+
+async function createPiConfig(c: BuildConfig) {
+  const ok = await runMake(c, 'Create Pi config', [piDefconfig(c.tree)])
+    && await runTask(c, 'Adjust Pi config', 'scripts/config', piConfigArgs(c.tree, path.join(c.objDir, '.config')))
+    && await runMake(c, 'Finish Pi config', ['olddefconfig']);
+  if (!ok) throw new UserError('Could not create .config.');
+}
+
+function commandExists(command: string): Promise<boolean> {
+  return new Promise(resolve => execFile(command, ['--version'], err => resolve(!err)));
 }
 
 async function createVmConfig(c: BuildConfig) {
@@ -313,12 +346,34 @@ async function bootVm(c: BuildConfig, t: VngTarget) {
     if (i > 20) throw new UserError('Port 1234 is already in use, probably by a VM started elsewhere.');
     await sleep(250);
   }
+  const files = vmFiles(c.objDir);
+  fs.rmSync(files.dir, { recursive: true, force: true });
+  fs.mkdirSync(files.dir, { recursive: true });
+  const { shell, rc } = vmShell(c.objDir, os.userInfo().shell || '/bin/bash');
+  fs.writeFileSync(files.shell, shell, { mode: 0o755 });
+  fs.writeFileSync(files.rc, rc);
   const terminal = vscode.window.createTerminal({
     name: `VM: ${t.name}`, shellPath: 'vng', shellArgs: vngArgs(t, c.objDir, true), cwd: c.objDir,
     iconPath: new vscode.ThemeIcon('vm'),
   });
   vm = { terminal, target: t.name, objDir: c.objDir };
   terminal.show();
+}
+
+/** Wait for the current VM to boot, and for its shell to take input if `stage` is "ready". */
+async function waitForVm(stage: 'booted' | 'ready') {
+  const booting = vm;
+  if (!booting) throw new UserError('The VM is not running.');
+  const file = vmFiles(booting.objDir)[stage];
+  if (fs.existsSync(file)) return;
+  await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'Waiting for the VM' }, async () => {
+    for (let i = 0; !fs.existsSync(file); i++) {
+      if (vm !== booting) throw new UserError('The VM stopped while booting. See its terminal.');
+      if (i > 600) throw new UserError('The VM did not finish booting within a minute. See its terminal.');
+      await sleep(100);
+    }
+  });
+  await sleep(200); // Let the prompt appear.
 }
 
 /** The running VM's terminal, if it runs this build on this target. */
@@ -331,7 +386,21 @@ async function run() {
   const t = currentTarget();
   if (!await checkFresh(c)) return;
   if (t.type === 'vng') return bootVm(c, t);
+  if (t.type === 'rpi4') return deployPi(c, t);
   await deployKernel(c, t);
+}
+
+async function deployPi(c: BuildConfig, t: Rpi4Target) {
+  const missing = piMissingOptions(fs.readFileSync(path.join(c.objDir, '.config'), 'utf8'));
+  if (missing.length && !await vscode.window.showWarningMessage(
+    `This kernel probably cannot start from the Pi's SD card. These must be built in: ${missing.join(', ')}.`, 'Continue Anyway')) return;
+  const ok = await vscode.window.showWarningMessage(`Boot this kernel on ${t.host}?`, {
+    modal: true,
+    detail: 'The Pi will reboot now and run this kernel once. Its normal kernel and config.txt are not changed, and the next reboot returns to them.',
+  }, 'Boot Once');
+  if (ok && !await runTask(c, `Boot on ${t.name}`, 'sh', ['-c', piDeploy(t, c, builtRelease(c.objDir)!)])) {
+    throw new UserError(`The kernel is not running on ${t.name}. See the terminal for the reason.`);
+  }
 }
 
 async function deployKernel(c: BuildConfig, t: SshTarget) {
@@ -344,6 +413,23 @@ async function deployKernel(c: BuildConfig, t: SshTarget) {
   if (ok && !await runTask(c, `Deploy to ${t.name}`, 'sh', ['-exc', script])) throw new UserError('Deploy failed.');
 }
 
+async function reloadInVm(c: BuildConfig, terminal: vscode.Terminal, ko: string) {
+  const name = path.basename(ko);
+  const files = vmFiles(c.objDir);
+  fs.rmSync(files.result, { force: true });
+  fs.writeFileSync(files.reload, vngReloadModule(c.objDir, ko));
+  terminal.sendText(`sh ${sq(files.reload)}`);
+  for (let i = 0; !fs.existsSync(files.result); i++) {
+    if (vm?.terminal !== terminal) throw new UserError(`The VM stopped while loading ${name}. See its terminal.`);
+    if (i > 300) throw new UserError(`${name} has not finished loading after 30 seconds. The VM's terminal may be busy with another program, or the kernel may be stuck or paused in the debugger.`);
+    await sleep(100);
+  }
+  const status = fs.readFileSync(files.result, 'utf8').trim();
+  if (status !== '0') throw new UserError(`Loading ${name} failed. See the VM's terminal.`);
+  await sleep(200); // Let the prompt return.
+  vscode.window.setStatusBarMessage(`$(check) ${name} loaded`, 5000);
+}
+
 /** Rebuild the module containing the active file, then reload it on the target. */
 async function reloadModule() {
   const c = await buildConfig();
@@ -352,13 +438,21 @@ async function reloadModule() {
   const ko = moduleTarget(c.objDir, rel);
   if (!ko) throw new UserError(`${rel} is not part of a built module. Set it to =m and build the kernel once.`);
   if (t.type === 'vng' && !runningVm(c, t)) throw new UserError('Boot the VM first.');
-  await make(c, `Build ${path.basename(ko)}`, [ko]);
+  // Building one module deletes modules.order, without which the next VM has no modules.
+  const order = path.join(c.objDir, 'modules.order');
+  const saved = fs.existsSync(order) ? fs.readFileSync(order) : undefined;
+  try {
+    await make(c, `Build ${path.basename(ko)}`, [ko]);
+  } finally {
+    if (saved) fs.writeFileSync(order, saved);
+  }
   const file = path.join(c.objDir, ko);
   if (t.type === 'vng') {
     const terminal = runningVm(c, t);
     if (!terminal) throw new UserError('The VM stopped during the build.');
-    terminal.show();
-    terminal.sendText(vngReloadModule(file));
+    await waitForVm('ready');
+    terminal.show(true);
+    await reloadInVm(c, terminal, file);
   } else if (!await runTask(c, `Load ${path.basename(ko)}`, 'sh', ['-ec', sshReloadModule(t, file)])) {
     throw new UserError(`Loading ${path.basename(ko)} failed.`);
   }
@@ -386,13 +480,9 @@ async function debug() {
   if (!await checkFresh(c)) return;
   if (t.type === 'vng' && !runningVm(c, t)) {
     await bootVm(c, t);
-    for (let i = 0; !await portOpen(VNG_GDB); i++) {
-      if (i > 60) throw new UserError('The VM did not start. See its terminal.');
-      await sleep(250);
-    }
-    // Software breakpoints only work once the kernel has set up its page tables.
-    await sleep(settings().get<number>('bootDelay', 4) * 1000);
   }
+  // Software breakpoints only work once the kernel has set up its page tables.
+  if (t.type === 'vng') await waitForVm('booted');
   await vscode.debug.startDebugging(vscode.workspace.workspaceFolders?.[0],
     gdbConfig(`Kernel: ${t.name}`, c.tree, c.objDir, remote, settings().get<string>('gdbPath') || 'gdb'));
 }
@@ -455,6 +545,15 @@ export function activate(context: vscode.ExtensionContext) {
   log = vscode.window.createOutputChannel('VSKernel', { log: true });
   diagnostics = vscode.languages.createDiagnosticCollection('checkpatch');
   compilerDiagnostics = vscode.languages.createDiagnosticCollection('vskernel-gcc');
+  kernelView = new KernelView(() => {
+    const tree = currentTree();
+    return { tree: tree && `${path.basename(tree)} ${treeVersion(tree) ?? ''}`, target: currentTarget().name };
+  });
+  menuStatus = vscode.window.createStatusBarItem('vskernel.menu', vscode.StatusBarAlignment.Left, 12);
+  menuStatus.name = 'Kernel Menu';
+  menuStatus.text = '$(chip) Kernel';
+  menuStatus.tooltip = 'Kernel commands';
+  menuStatus.command = 'vskernel.menu';
   treeStatus = vscode.window.createStatusBarItem('vskernel.tree', vscode.StatusBarAlignment.Left, 11);
   treeStatus.name = 'Kernel Tree';
   treeStatus.command = 'vskernel.selectTree';
@@ -466,7 +565,7 @@ export function activate(context: vscode.ExtensionContext) {
 
   const commands: Record<string, () => unknown> = {
     build, buildFile, compileCommands, checkpatch: checkpatchActive, selectTree, selectTarget, run, reloadModule, debug, menuconfig, xconfig,
-    configure: () => configure(), configureOption,
+    configure: () => configure(), configureOption, menu: showMenu,
   };
   for (const [name, fn] of Object.entries(commands)) {
     context.subscriptions.push(vscode.commands.registerCommand(`vskernel.${name}`, async () => {
@@ -488,7 +587,9 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.window.registerCustomEditorProvider(VIEW_TYPE, kconfigEditor, { webviewOptions: { retainContextWhenHidden: true } }),
     vscode.languages.registerDefinitionProvider({ scheme: 'file' }, optionDefinitions),
-    log, diagnostics, compilerDiagnostics, treeStatus, targetStatus,
+    log, diagnostics, compilerDiagnostics, menuStatus, treeStatus,
+    vscode.window.registerTreeDataProvider('vskernel.actions', kernelView),
+    targetStatus,
     vscode.workspace.onDidChangeWorkspaceFolders(refreshStatus),
     vscode.window.onDidChangeActiveTextEditor(refreshStatus),
     vscode.window.onDidCloseTerminal(t => { if (vm?.terminal === t) vm = undefined; }),

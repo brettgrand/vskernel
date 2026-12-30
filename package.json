@@ -105,6 +105,11 @@
         "command": "vskernel.configureOption",
         "title": "Configure This Option",
         "category": "Kernel"
+      },
+      {
+        "command": "vskernel.menu",
+        "title": "Show Menu",
+        "category": "Kernel"
       }
     ],
     "keybindings": [
@@ -180,13 +185,6 @@
           "default": "",
           "description": "GDB program. For cross debugging, use gdb-multiarch.",
           "scope": "resource"
-        },
-        "vskernel.bootDelay": {
-          "type": "number",
-          "default": 4,
-          "description": "Seconds to let a new VM boot before attaching the debugger.",
-          "scope": "resource",
-          "minimum": 0
         },
         "vskernel.checkpatch.onSave": {
           "type": "boolean",
@@ -276,6 +274,35 @@
                     "description": "host:port, or a serial device wired to kgdb."
                   }
                 }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "name",
+                  "host"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "rpi4"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "host": {
+                    "type": "string",
+                    "description": "The Pi's host name, user@host, or an alias from ~/.ssh/config."
+                  },
+                  "buildDir": {
+                    "type": "string",
+                    "description": "Absolute path of a build directory for this board."
+                  },
+                  "gdbRemote": {
+                    "type": "string",
+                    "description": "host:port, or a serial device wired to kgdb."
+                  }
+                }
               }
             ]
           }
@@ -302,7 +329,31 @@
           "when": "resourceScheme == file && editorLangId =~ /^(c|cpp|makefile|plaintext)$/"
         }
       ]
-    }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "vskernel",
+          "title": "Kernel",
+          "icon": "media/kernel.svg"
+        }
+      ]
+    },
+    "views": {
+      "vskernel": [
+        {
+          "id": "vskernel.actions",
+          "name": "Actions",
+          "icon": "media/kernel.svg"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "vskernel.actions",
+        "contents": "No kernel tree is selected.\n[Select Kernel Tree](command:vskernel.selectTree)"
+      }
+    ]
   },
   "devDependencies": {
     "@types/node": "^22.20.8",

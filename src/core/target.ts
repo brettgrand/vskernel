@@ -24,7 +24,17 @@ export interface SshTarget {
   gdbRemote?: string;
 }
 
-export type Target = VngTarget | SshTarget;
+/** A Raspberry Pi 4 Model B running a 64-bit-capable OS from its SD card. */
+export interface Rpi4Target {
+  type: 'rpi4';
+  name: string;
+  host: string;
+  /** Build directory for this board, separate from builds for the host's architecture. */
+  buildDir?: string;
+  gdbRemote?: string;
+}
+
+export type Target = VngTarget | SshTarget | Rpi4Target;
 
 /** vng's --debug always serves GDB on this port. */
 export const VNG_GDB = 'localhost:1234';
@@ -33,9 +43,33 @@ export function sq(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * Files that report a VM's progress. The guest runs `shell` as its login shell,
+ * which creates `booted`, and then `ready` once the user's shell takes input.
+ * Anything typed before that would be garbled.
+ */
+export function vmFiles(objDir: string) {
+  const dir = path.join(objDir, '.vskernel', 'vm');
+  return { dir, shell: path.join(dir, 'shell'), rc: path.join(dir, 'bashrc'), booted: path.join(dir, 'booted'), ready: path.join(dir, 'ready'),
+    reload: path.join(dir, 'reload'), result: path.join(dir, 'result') };
+}
+
+/** Contents of the `shell` and `rc` files, for a user whose shell is `userShell`. */
+export function vmShell(objDir: string, userShell: string): { shell: string; rc: string } {
+  const f = vmFiles(objDir);
+  const bash = path.basename(userShell) === 'bash';
+  return {
+    // The guest sets SHELL to this script, so name the real one.
+    shell: `#!/bin/sh\n: > ${sq(f.booted)}\nexport SHELL=${sq(userShell)}\n` +
+      (bash ? `exec ${sq(userShell)} --rcfile ${sq(f.rc)}\n` : `: > ${sq(f.ready)}\nexec ${sq(userShell)}\n`),
+    rc: `[ -f ~/.bashrc ] && . ~/.bashrc\n: > ${sq(f.ready)}\n`,
+  };
+}
+
 export function vngArgs(t: VngTarget, objDir: string, debug: boolean): string[] {
+  const f = vmFiles(objDir);
   return [
-    '--run', objDir,
+    '--run', objDir, `--rwdir=${f.dir}`, '--shell', f.shell,
     ...(t.memory ? ['--memory', t.memory] : []),
     ...(t.cpus ? ['--cpus', String(t.cpus)] : []),
     ...(t.append ? ['--append', t.append] : []),
@@ -49,13 +83,17 @@ function reload(ko: string): string {
   return `if [ -d /sys/module/${name} ]; then sudo rmmod ${name}; fi && sudo insmod ${sq(ko)} && sudo dmesg | tail -n 15`;
 }
 
-/** Typed into the VM's shell. The guest shares the host's filesystem, so no copy is needed. */
-export function vngReloadModule(ko: string): string {
-  return reload(ko);
+/**
+ * Contents of the `reload` file, a script run in the VM that leaves its exit
+ * status in `result`. The guest shares the host's filesystem, so no copy is needed.
+ */
+export function vngReloadModule(objDir: string, ko: string): string {
+  const { result } = vmFiles(objDir);
+  return `${reload(ko)}\nstatus=$?\necho $status > ${sq(`${result}.new`)} && mv ${sq(`${result}.new`)} ${sq(result)}\nexit $status\n`;
 }
 
 /** Host shell script that copies a module to the target and reloads it. */
-export function sshReloadModule(t: SshTarget, ko: string): string {
+export function sshReloadModule(t: SshTarget | Rpi4Target, ko: string): string {
   const remote = `/tmp/${path.basename(ko)}`;
   return [
     `scp ${sq(ko)} ${sq(`${t.host}:${remote}`)}`,

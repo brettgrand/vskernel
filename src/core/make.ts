@@ -25,6 +25,15 @@ export function makeArgs(c: BuildConfig, targets: string[] = []): string[] {
   ];
 }
 
+/** Whether a .config is for arm64, or undefined if there is no such file. */
+export function isArm64Config(dotConfig: string): boolean | undefined {
+  try {
+    return /^CONFIG_ARM64=y$/m.test(fs.readFileSync(dotConfig, 'utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
 /** Tree-relative path of `file`, or undefined when it is outside the tree. */
 export function relativeToTree(tree: string, file: string): string | undefined {
   const rel = path.relative(tree, file);

@@ -6,11 +6,13 @@ Edit, build, boot, and debug the Linux kernel from VS Code, on a VM or a target 
 
 This is an early version. Building single files, booting VMs, reloading modules,
 debugging, and the configuration editor have been tested on x86-64 Ubuntu, with
-VS Code 1.135 and Linux 7.4. The configuration editor and single-file builds
+VS Code 1.151 and Linux 7.4. The configuration editor and single-file builds
 have also been tested with Linux 6.8.
 
-**Deploying to boards and cross-compiling have not been tested.** Deploying
-overwrites the kernel image at `kernelPath`, so keep another way to boot the board.
+**Deploying to boards has not been tested on real hardware.** For the Raspberry Pi 4,
+the deploy steps have been rehearsed only against a simulated Pi. For `ssh`
+targets, deploying overwrites the kernel image at `kernelPath`, so keep another
+way to boot the board.
 
 ## Requirements
 
@@ -28,7 +30,9 @@ overwrites the kernel image at `kernelPath`, so keep another way to boot the boa
 Run the last two commands again to update after changing the code, then run
 **Developer: Reload Window**. To try changes without installing, press F5.
 
-Open a kernel tree to start. All commands are in the Command Palette under **Kernel**.
+Open a kernel tree to start. Click the **Kernel** icon in the Activity Bar for a
+panel of actions, or **Kernel** in the status bar for the same list as a menu.
+All commands are in the Command Palette under **Kernel**.
 
 | Command | What it does |
 |---|---|
@@ -74,6 +78,38 @@ With no configuration, the target is a local virtme-ng VM. To add others:
 ]
 ```
 
+## Raspberry Pi 4
+
+This target runs your kernel **once**. The Pi's normal kernel and `config.txt`
+are never changed, and its next reboot returns to them.
+
+```json
+"vskernel.targets": [
+  { "type": "rpi4", "name": "Pi 4", "host": "pi@raspberrypi.local", "buildDir": "/home/me/build/pi4" }
+]
+```
+
+On the Pi, you need a 64-bit Raspberry Pi OS on an SD card, SSH login with a key,
+`sudo` without a password, and `rsync`. On your computer, install
+`gcc-aarch64-linux-gnu`. Architecture and compiler settings are automatic.
+
+1. Click the target in the status bar and choose the Pi.
+2. Run **Kernel: Build**. If there is no `.config`, choose **Raspberry Pi 4 Config**.
+3. Run **Kernel: Boot VM or Deploy to Board**.
+
+The kernel goes in `vskernel/` on the boot partition, selected by a `tryboot.txt`
+that the firmware reads for one boot only. VSKernel then waits for the Pi and
+reports which kernel it is running. If the new kernel panics, the Pi restarts
+into its normal kernel by itself. If it hangs, unplug the power and plug it in again.
+
+Both mainline and [Raspberry Pi's kernel](https://github.com/raspberrypi/linux)
+can be used. With mainline, the overlays and `dtparam` lines in `config.txt` are
+left out, because they are made for Raspberry Pi's kernel. Use wired Ethernet for
+the first boot. Early Pi 4 boards (revisions 1.0 and 1.1) only support
+this if their EEPROM is not write-protected.
+
+## Other boards
+
 For cross builds, set `vskernel.arch` and `vskernel.crossCompile`, and usually
 `vskernel.gdbPath` to `gdb-multiarch`.
 
@@ -102,7 +138,8 @@ them in the Debug Console as `-exec lx-symbols`.
 - Only one VM can run with debugging at a time, because `vng` always uses port 1234.
 - The debugger attaches after boot, so early boot code cannot be debugged yet.
 - Reloading uses `insmod`, so load a module's dependencies first.
-- Device trees are not deployed to boards.
+- Device trees are deployed only to the Raspberry Pi 4.
+- Kernel modules on the Pi are kept until you delete them from `/lib/modules`.
 
 ## Troubleshooting
 
