@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { BuildConfig, makeArgs } from './make';
@@ -27,10 +28,22 @@ export function planSource(c: BuildConfig): string {
   return c.objDir === c.tree ? path.join(c.tree, '.vskernel', 'source') : c.tree;
 }
 
+/** Identifies a config, together with the settings it is built with. */
+export function configId(c: BuildConfig, config: string): string {
+  return crypto.createHash('sha256').update(JSON.stringify({ ...c, jobs: 0 })).update(config).digest('hex');
+}
+
+/** Holds the configId that the generated headers in the plan directory belong to. */
+const preparedFile = (c: BuildConfig) => path.join(planDir(c.objDir), '.prepared');
+
+/** Record that the plan directory was prepared for `config`. */
+export function setPrepared(c: BuildConfig, config: string) { fs.writeFileSync(preparedFile(c), configId(c, config)); }
+
 /** Create or refresh the plan directory, by default for the build's own config, and, if needed, its view of the source. */
 export function setUpPlan(c: BuildConfig, config?: string) {
   const dir = planDir(c.objDir);
   fs.mkdirSync(dir, { recursive: true });
+  fs.rmSync(preparedFile(c), { force: true });
   if (config === undefined) fs.copyFileSync(path.join(c.objDir, '.config'), path.join(dir, '.config'));
   else fs.writeFileSync(path.join(dir, '.config'), config);
   const view = planSource(c);
@@ -111,14 +124,16 @@ const EDITOR_HEADER = `/* Made by VSKernel for the C/C++ extension. Not used in 
 #endif
 `;
 
-/** Write compile_commands.json for use in editors, and return its path. */
-export function writeCompileCommands(commands: CompileCommand[], c: BuildConfig): string {
-  const header = path.join(c.objDir, '.vskernel', 'editor.h');
+/** Where that header goes. */
+export function editorHeader(c: BuildConfig): string { return path.join(c.objDir, '.vskernel', 'editor.h'); }
+
+/** The text of a compile_commands.json for use in editors. Also writes the header it refers to. */
+export function compileCommandsText(commands: CompileCommand[], c: BuildConfig): string {
+  const header = editorHeader(c);
   fs.mkdirSync(path.dirname(header), { recursive: true });
-  fs.writeFileSync(header, EDITOR_HEADER);
-  const out = path.join(c.tree, 'compile_commands.json');
-  fs.writeFileSync(out, JSON.stringify(commands.map(x => ({ ...x, command: x.command.replace(' -c -o ', () => ` -include ${header} -c -o `) })), null, 1));
-  return out;
+  // Left alone if possible, because editors check every file again when it changes.
+  if (!fs.existsSync(header) || fs.readFileSync(header, 'utf8') !== EDITOR_HEADER) fs.writeFileSync(header, EDITOR_HEADER);
+  return JSON.stringify(commands.map(x => ({ ...x, command: x.command.replace(' -c -o ', () => ` -include ${header} -c -o `) })), null, 1);
 }
 
 /** The existing source files among `commands`, sorted. Others are made by the build. */
@@ -262,6 +277,8 @@ export interface FileList {
   kinds: Map<string, FileKind>;
   /** Those and any others the build needs. */
   used: Set<string>;
+  /** The text of compile_commands.json. Large, so only recent lists have it. */
+  commands?: string;
 }
 
 const shared = new Map<string, FileLists>();
@@ -281,15 +298,25 @@ export class FileLists {
   }
 
   /** The files used by `config`. See prepareArgs for `complete`. */
-  get(config: string, signal: AbortSignal, complete = true): Promise<FileList> {
+  get(config: string, signal: AbortSignal, complete = true, withCommands = false): Promise<FileList> {
     return withPlan(this.c, async () => {
       if (signal.aborted) throw new Error('Stopped.');
       const old = this.known.get(config);
       this.known.delete(config);
-      const files = old && !await this.changedSince(old.at, signal) ? old : { at: Date.now(), files: await this.compute(config, signal, complete) };
+      const files = old && (old.files.commands || !withCommands) && !await this.changedSince(old.at, signal) ? old : { at: Date.now(), files: await this.compute(config, signal, complete) };
       this.known.set(config, files); // Last, as the most recently used.
+      [...this.known.values()].slice(0, -2).forEach(k => delete k.files.commands);
       if (this.known.size > 6) this.known.delete(this.known.keys().next().value!);
       return files.files;
+    });
+  }
+
+  /** Make sure that the generated headers in the plan directory are those of `config`, not of edits that were looked at since. */
+  prepare(config: string, signal: AbortSignal): Promise<void> {
+    return withPlan(this.c, async () => {
+      if (signal.aborted) throw new Error('Stopped.');
+      const file = preparedFile(this.c);
+      if (!fs.existsSync(file) || fs.readFileSync(file, 'utf8') !== configId(this.c, config)) await this.setUp(config, signal, false);
     });
   }
 
@@ -323,17 +350,23 @@ export class FileLists {
     return r.code !== 0 || r.stdout !== '';
   }
 
-  private async compute(config: string, signal: AbortSignal, complete: boolean): Promise<FileList> {
+  private async setUp(config: string, signal: AbortSignal, complete: boolean) {
     const { c } = this;
     setUpPlan(c, config);
-    const cwd = planSource(c);
-    const prepared = await run('make', prepareArgs(c, complete), cwd, signal);
+    const prepared = await run('make', prepareArgs(c, complete), planSource(c), signal);
     if (prepared.code !== 0) throw new Error(prepared.stderr.trim().split('\n').slice(0, 3).join(' ') || 'make prepare failed.');
-    const { stdout } = await run('make', dryRunArgs(c), cwd, signal);
-    const kinds = fileKinds(planCommands(stdout, c), c);
+    setPrepared(c, config);
+  }
+
+  private async compute(config: string, signal: AbortSignal, complete: boolean): Promise<FileList> {
+    const { c } = this;
+    await this.setUp(config, signal, complete);
+    const { stdout } = await run('make', dryRunArgs(c), planSource(c), signal);
+    const commands = planCommands(stdout, c);
+    const kinds = fileKinds(commands, c);
     if (!kinds.size) throw new Error('Make did not list any files.');
     const used = new Set([...kinds.keys(), ...mentioned(stdout, c)]);
     await addIncluded(used, c.tree);
-    return { kinds, used };
+    return { kinds, used, commands: compileCommandsText(commands, c) };
   }
 }

@@ -45,7 +45,7 @@ All commands are in the Command Palette under **Kernel**.
 | Debug on Target | Attaches GDB, booting the VM first if needed. |
 | Select Kernel Tree | Chooses which source tree to use. Also in the status bar. |
 | Select Target | Switches between VMs and boards. Also in the status bar. |
-| Generate compile_commands.json | Sets up code navigation and tools such as `clangd`. Needs a config, but no build. With Microsoft's C/C++ extension, choose **Use It** when asked, then allow a few minutes. Until then it shows false errors, marked `C/C++` in the Problems panel. |
+| Generate compile_commands.json | Sets up code navigation and tools such as `clangd`. Needs a config, but no build. With Microsoft's C/C++ extension, choose **Use It** when asked, then allow a few minutes. Until then it shows false errors, marked `C/C++` in the Problems panel. Once set up, it follows changes to `.config`, Makefiles and the git branch by itself. To stop that, delete `compile_commands.json`. |
 | List Files in This Config | Lists the source files that the current config compiles, without building. The list is saved as `.vskernel/files.txt` in the build directory, ready for `cscope -i`. |
 | Run checkpatch on Current File | Shows style problems in the editor. |
 | Open Graphical Config Editor | Edits the kernel configuration in a separate window (`make xconfig`). Needs the Qt development packages, such as `qt6-base-dev`. |

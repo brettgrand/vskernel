@@ -6,8 +6,9 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { checkpatchArgs, parseCheckpatch } from './core/checkpatch';
 import { gdbConfig } from './core/debug';
-import { CompileCommand, dryRunArgs, planCommands, planSource, prepareArgs, setUpPlan, sourceFiles, withPlan, writeCompileCommands } from './core/files';
+import { CompileCommand, compileCommandsText, dryRunArgs, planCommands, planSource, prepareArgs, setPrepared, setUpPlan, sourceFiles, withPlan } from './core/files';
 import { CompilerMessage, parseCompilerLine } from './core/gcc';
+import { writeCompileCommands } from './core/navigation';
 import { findOption } from './core/options';
 import { BuildConfig, isArm64Config, makeArgs, moduleTarget, objectTarget, relativeToTree } from './core/make';
 import { PI_CROSS_COMPILE, piConfigArgs, piDefconfig, piDeploy, piMissingOptions } from './core/pi';
@@ -138,8 +139,8 @@ function currentTarget(): Target {
   return all.find(t => t.name === state.get('target')) ?? all[0];
 }
 
-function buildToDim(tree: string): BuildConfig | undefined {
-  if (!settings(tree).get('dimUnusedFiles')) return undefined;
+/** The build that the Explorer and code navigation follow. */
+function buildToFollow(tree: string): BuildConfig | undefined {
   try {
     const c = configFor(tree);
     return otherProcessor(c) ? undefined : c;
@@ -151,7 +152,7 @@ function buildToDim(tree: string): BuildConfig | undefined {
 function refreshStatus() {
   kernelView.refresh();
   const tree = currentTree();
-  dimming.use(tree ? buildToDim(tree) : undefined);
+  dimming.use(tree ? buildToFollow(tree) : undefined, settings(tree).get('dimUnusedFiles', true));
   const several = !tree && workspaceTrees().length > 1;
   if (!tree && !several) {
     menuStatus.hide();
@@ -303,26 +304,29 @@ async function buildFile() {
   await make(c, `Build ${path.basename(rel)}`, [objectTarget(rel)!]);
 }
 
-/** The commands that compile the kernel with its current config. Needs no build. */
-async function planBuild(c: BuildConfig): Promise<CompileCommand[]> {
+/** The commands that compile the kernel with its current config, and that config. Needs no build. */
+async function planBuild(c: BuildConfig): Promise<{ commands: CompileCommand[]; config: string; at: number }> {
   await ensureConfig(c);
+  const at = Date.now();
+  const config = fs.readFileSync(path.join(c.objDir, '.config'), 'utf8');
   const output = await withPlan(c, async () => {
-    setUpPlan(c);
+    setUpPlan(c, config);
     const cwd = planSource(c);
     if (!await runTask(c, 'Prepare file list', 'make', prepareArgs(c), cwd)) {
       throw new UserError('Could not prepare the file list. See the terminal for the reason.');
     }
+    setPrepared(c, config);
     return vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'Listing kernel files' },
       () => new Promise<string>(resolve => execFile('make', dryRunArgs(c), { cwd, maxBuffer: 1 << 30 }, (_e, stdout) => resolve(stdout))));
   });
   const commands = planCommands(output, c);
   if (!commands.length) throw new UserError('Make did not list any files for this config.');
-  return commands;
+  return { commands, config, at };
 }
 
 async function listFiles() {
   const c = await buildConfig();
-  const files = sourceFiles(await planBuild(c));
+  const files = sourceFiles((await planBuild(c)).commands);
   const out = path.join(c.objDir, '.vskernel', 'files.txt');
   fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.writeFileSync(out, files.join('\n') + '\n');
@@ -332,7 +336,10 @@ async function listFiles() {
 
 async function compileCommands() {
   const c = await buildConfig();
-  const out = writeCompileCommands(await planBuild(c), c);
+  const out = path.join(c.tree, 'compile_commands.json');
+  const { commands, config, at } = await planBuild(c);
+  writeCompileCommands(compileCommandsText(commands, c), c, config, at);
+  dimming.refresh(); // Keeps it up to date from now on.
   const cpp = vscode.workspace.getConfiguration('C_Cpp');
   // Either one path or a list, which is [""] when nothing is set.
   const inUse = [cpp.get<string | string[]>('default.compileCommands') ?? ''].flat().some(Boolean);
@@ -635,7 +642,7 @@ export function activate(context: vscode.ExtensionContext) {
     }));
   }
 
-  kconfigEditor = new KconfigEditor(context.extensionUri, configForFile);
+  kconfigEditor = new KconfigEditor(context.extensionUri, configForFile, () => dimming.refresh());
   context.subscriptions.push(
     vscode.window.registerCustomEditorProvider(VIEW_TYPE, kconfigEditor, { webviewOptions: { retainContextWhenHidden: true } }),
     vscode.languages.registerDefinitionProvider({ scheme: 'file' }, optionDefinitions),

@@ -35,7 +35,7 @@ class ConfigDocument implements vscode.CustomDocument {
   private readonly closed = new AbortController();
   private readonly lists: FileLists;
 
-  constructor(readonly uri: vscode.Uri, readonly config: BuildConfig, readonly session: KconfigSession) {
+  constructor(readonly uri: vscode.Uri, readonly config: BuildConfig, readonly session: KconfigSession, private readonly settled: () => void) {
     this.lists = FileLists.for(config);
     this.touch();
     // Polling also works outside the workspace and when the file is replaced.
@@ -67,6 +67,7 @@ class ConfigDocument implements vscode.CustomDocument {
   async startOver() {
     this.reviewing?.abort();
     this.show(undefined);
+    this.settled();
     await this.remember();
   }
 
@@ -101,6 +102,7 @@ class ConfigDocument implements vscode.CustomDocument {
         }
       }
       if (!signal.aborted) this.show(review);
+      if (!this.dirty) this.settled();
     } catch { /* The helper stopped, which the next edit reports. */ }
   }
 
@@ -131,6 +133,7 @@ class ConfigDocument implements vscode.CustomDocument {
     this.searching?.abort();
     fs.unwatchFile(this.uri.fsPath, this.onDiskChange);
     this.session.dispose();
+    this.settled();
   }
 }
 
@@ -141,7 +144,9 @@ export class KconfigEditor implements vscode.CustomEditorProvider<ConfigDocument
   private readonly documents = new Set<ConfigDocument>();
   private pendingReveal?: string;
 
-  constructor(private readonly extension: vscode.Uri, private readonly configFor: (dotConfig: string) => BuildConfig) {}
+  constructor(private readonly extension: vscode.Uri, private readonly configFor: (dotConfig: string) => BuildConfig,
+    /** Called when edits were saved or dropped, after looking into them. */
+    private readonly settled: () => void) {}
 
   /** Open the editor for a build, optionally at an option such as "USB". */
   async open(c: BuildConfig, option?: string) {
@@ -157,7 +162,7 @@ export class KconfigEditor implements vscode.CustomEditorProvider<ConfigDocument
     const session = await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Window, title: 'Reading kernel configuration' },
       () => KconfigSession.start(config, vscode.Uri.joinPath(this.extension, 'helper', 'kconfig.c').fsPath));
-    const doc = new ConfigDocument(uri, config, session);
+    const doc = new ConfigDocument(uri, config, session, this.settled);
     await doc.startOver();
     if (context.backupId) {
       await session.load(vscode.Uri.parse(context.backupId).fsPath);

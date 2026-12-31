@@ -5,10 +5,11 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, test } from 'node:test';
 import { parseCheckpatch } from '../src/core/checkpatch';
-import { changes, configValues, fileKinds, FileLists, leftOut, parseDryRun, planDir, planSource, setUpPlan, sourceFiles, writeCompileCommands } from '../src/core/files';
+import { changes, configValues, fileKinds, FileLists, leftOut, parseDryRun, planDir, planSource, setUpPlan, compileCommandsText, sourceFiles } from '../src/core/files';
 import { parseCompilerLine } from '../src/core/gcc';
 import { KconfigSession } from '../src/core/kconfig';
 import { BuildConfig, makeArgs, moduleName, moduleTarget, relativeToTree } from '../src/core/make';
+import { navigates, updateNavigation } from '../src/core/navigation';
 import { controlledFiles, optionFiles } from '../src/core/optionFiles';
 import { piDeploy, piInstall, piMissingOptions, piPreflight } from '../src/core/pi';
 import { sq, sshDeployKernel, sshReloadModule, vngArgs } from '../src/core/target';
@@ -200,7 +201,7 @@ test('files that depend on an option', async () => {
 });
 
 /** A stand-in for the kernel's Makefile that compiles x.c only if X is set, and counts its runs. */
-const FAKE = 'prepare:\n\t@echo run >> $(CURDIR)/../runs\nall:\n\t@: $(if $(findstring X=y,$(file <.vskernel/files/.config)),; gcc -c -o x.o $(CURDIR)/x.c); gcc -c -o y.o $(CURDIR)/y.c\n';
+const FAKE = 'olddefconfig: ;\nprepare:\n\t@echo run >> $(CURDIR)/../runs\nall:\n\t@: $(if $(findstring X=y,$(file <.vskernel/files/.config)),; gcc -c -o x.o $(CURDIR)/x.c); gcc -c -o y.o $(CURDIR)/y.c\n';
 test('file lists are remembered until a Makefile changes, and can be stopped', async () => {
   const dir = scratch({ 'tree/Makefile': FAKE, 'tree/x.c': '', 'tree/y.c': '# include "inc/i.c"\n', 'tree/inc/i.c': '#include <inc/j.c>\n', 'tree/inc/j.c': '', 'obj/.config': '' });
   const c: BuildConfig = { tree: path.join(dir, 'tree'), objDir: path.join(dir, 'obj'), jobs: 1, extraArgs: [] };
@@ -228,13 +229,43 @@ test('file lists are remembered until a Makefile changes, and can be stopped', a
 test('compile commands for editors mean the same to a compiler', () => {
   const tree = scratch({ 'a.c': '__typeof_unqual__(int) x;\n' });
   const c = { ...cfg, tree, objDir: tree };
-  const [got] = JSON.parse(fs.readFileSync(writeCompileCommands([{ directory: tree, file: path.join(tree, 'a.c'), command: 'gcc -E -P -c -o a.i a.c' }], c), 'utf8'));
+  const [got] = JSON.parse(compileCommandsText([{ directory: tree, file: path.join(tree, 'a.c'), command: 'gcc -E -P -c -o a.i a.c' }], c));
   const output = (define: string) => {
     execFileSync('sh', ['-c', got.command.replace('gcc', `gcc ${define}`)], { cwd: got.directory });
     return fs.readFileSync(path.join(tree, 'a.i'), 'utf8').trim();
   };
   assert.equal(output(''), '__typeof_unqual__(int) x;');
   assert.equal(output('-D__INTELLISENSE__'), '__typeof__(int) x;');
+});
+
+test('code navigation follows the saved config', async () => {
+  const dir = scratch({ 'tree/Makefile': FAKE, 'tree/x.c': '', 'tree/y.c': '', 'obj/.config': '' });
+  const c: BuildConfig = { tree: path.join(dir, 'tree'), objDir: path.join(dir, 'obj'), jobs: 1, extraArgs: [] };
+  fs.symlinkSync(path.join(c.objDir, '.vskernel'), path.join(c.tree, '.vskernel'));
+  const old = new Date(Date.now() - 60000);
+  fs.utimesSync(path.join(c.tree, 'Makefile'), old, old);
+  const json = path.join(c.tree, 'compile_commands.json');
+  const files = () => JSON.parse(fs.readFileSync(json, 'utf8')).map((x: { file: string }) => path.basename(x.file));
+  const runs = () => fs.readFileSync(path.join(dir, 'runs'), 'utf8').split('\n').length - 1;
+  const lists = new FileLists(c), on = new AbortController().signal, X = 'CONFIG_X=y\n';
+  fs.writeFileSync(json, '[]');
+  assert.equal(navigates(c), false); // Another tool's.
+  assert.equal(await updateNavigation(c, '', lists, on), true);
+  assert.equal(navigates(c), true);
+  assert.deepEqual([files(), runs()], [['y.c'], 1]);
+  assert.equal(await updateNavigation(c, '', lists, on), false);
+  assert.equal(runs(), 1);
+  // Looking at unsaved edits must not leave their headers behind.
+  await lists.get(X, on);
+  assert.equal(await updateNavigation(c, '', lists, on), false);
+  assert.deepEqual([files(), runs(), fs.readFileSync(path.join(planDir(c.objDir), '.config'), 'utf8')], [['y.c'], 3, '']);
+  assert.equal(await updateNavigation(c, X, lists, on), true);
+  assert.deepEqual(files(), ['x.c', 'y.c']);
+  // A list from an earlier session has no commands, but they are needed to go back.
+  const later = new FileLists(c), { kinds, used } = await lists.get('', on);
+  later.restore('', Date.now(), { kinds, used });
+  assert.equal(await updateNavigation(c, '', later, on), true);
+  assert.deepEqual(files(), ['y.c']);
 });
 
 test('view of a source tree that is also built in', () => {
