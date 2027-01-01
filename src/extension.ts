@@ -10,15 +10,42 @@ import { CompileCommand, compileCommandsText, dryRunArgs, planCommands, planSour
 import { CompilerMessage, parseCompilerLine } from './core/gcc';
 import { writeCompileCommands } from './core/navigation';
 import { findOption } from './core/options';
-import { BuildConfig, isArm64Config, makeArgs, moduleTarget, objectTarget, relativeToTree } from './core/make';
+import { BuildConfig, configArch, makeArgs, moduleTarget, objectTarget, relativeToTree } from './core/make';
 import { PI_CROSS_COMPILE, piConfigArgs, piDefconfig, piDeploy, piMissingOptions } from './core/pi';
-import { Rpi4Target, SshTarget, Target, VNG_GDB, VngTarget, sq, sshDeployKernel, sshReloadModule, vmFiles, vmShell, vngArgs, vngReloadModule } from './core/target';
+import { tinkerConfigArgs, TINKER_CROSS_COMPILE, TINKER_DEFCONFIG, tinkerDeploy, tinkerMissingOptions, tinkerSetUp } from './core/tinker';
+import { Rpi4Target, SshTarget, Target, TinkerTarget, TrialTarget, VNG_GDB, VngTarget, sq, sshDeployKernel, sshReloadModule, vmFiles, vmShell, vngArgs, vngReloadModule } from './core/target';
 import { builtRelease, discoverTrees, findTree, foreignObjDir, isKernelTree, staleBuild, treeVersion } from './core/tree';
 import { Dimming } from './dimming';
 import { KconfigEditor, VIEW_TYPE } from './kconfigEditor';
 import { KernelView, showMenu } from './menu';
 
 const DEFAULT_TARGET: Target = { type: 'vng', name: 'Local VM' };
+
+const CROSS_COMPILE = { arm64: PI_CROSS_COMPILE, arm: TINKER_CROSS_COMPILE };
+
+/** What differs between the boards that can try a kernel once. */
+const BOARDS: Partial<Record<Target['type'], {
+  /** Used in prompts, e.g. "Raspberry Pi 4 Config". */
+  label: string;
+  arch: 'arm64' | 'arm';
+  defconfig: (tree: string) => string;
+  configArgs: (tree: string, dotConfig: string) => string[];
+  missingOptions: (dotConfig: string) => string[];
+  deploy: (t: TrialTarget, c: BuildConfig, release: string) => string;
+}>> = {
+  rpi4: {
+    label: 'Raspberry Pi 4', arch: 'arm64', defconfig: piDefconfig, configArgs: piConfigArgs, missingOptions: piMissingOptions,
+    deploy: (t, c, release) => piDeploy(t as Rpi4Target, c, release),
+  },
+  'tinker-s': {
+    label: 'Tinker Board S', arch: 'arm', defconfig: () => TINKER_DEFCONFIG, configArgs: (_, dotConfig) => tinkerConfigArgs(dotConfig),
+    missingOptions: tinkerMissingOptions, deploy: (t, c, release) => tinkerDeploy(t as TinkerTarget, c, release),
+  },
+};
+
+function isTrial(t: Target): t is TrialTarget {
+  return t.type in BOARDS;
+}
 
 let state: vscode.Memento;
 let extensionPath: string;
@@ -103,25 +130,27 @@ async function buildConfig(): Promise<BuildConfig> {
 
 /** Whether the existing .config is for a different processor than the build would be. */
 function otherProcessor(c: BuildConfig): boolean {
-  const forArm = isArm64Config(path.join(c.objDir, '.config'));
-  const wantArm = c.arch === 'arm64' || (!c.arch && process.arch === 'arm64');
-  return forArm !== undefined && forArm !== wantArm && (!c.arch || ['arm64', 'x86', 'x86_64'].includes(c.arch));
+  const have = configArch(path.join(c.objDir, '.config'));
+  const arch = c.arch ?? process.arch;
+  const known = ['arm64', 'arm', 'x86', 'x86_64', 'x64'].includes(arch);
+  return have !== undefined && known && have !== (arch === 'arm64' || arch === 'arm' ? arch : 'other');
 }
 
 /** Settings for building `tree` for the current target, or for the existing build in `buildDir`. */
 function configFor(tree: string, buildDir?: string): BuildConfig {
   const s = settings(tree);
   const t = currentTarget();
-  const arm = buildDir ? isArm64Config(path.join(buildDir, '.config')) : t.type === 'rpi4';
-  const cross = arm && process.arch !== 'arm64' ? PI_CROSS_COMPILE : undefined;
-  const objDir = (buildDir ?? ((t.type === 'rpi4' && t.buildDir) || s.get<string>('buildDir', ''))).replace(/^~(?=\/)/, os.homedir());
+  const board = BOARDS[t.type];
+  const arm = [buildDir ? configArch(path.join(buildDir, '.config')) : board?.arch].find(a => a === 'arm64' || a === 'arm');
+  const cross = arm && arm !== process.arch ? CROSS_COMPILE[arm] : undefined;
+  const objDir = (buildDir ?? ((isTrial(t) && t.buildDir) || s.get<string>('buildDir', ''))).replace(/^~(?=\/)/, os.homedir());
   if (objDir && !path.isAbsolute(objDir)) throw new UserError('buildDir must be an absolute path.');
   const foreign = objDir && foreignObjDir(tree, objDir);
   if (foreign) throw new UserError(`${objDir} holds a build of ${foreign}. Set a different vskernel.buildDir for ${tree}.`);
   return {
     tree,
     objDir: objDir || tree,
-    arch: arm ? 'arm64' : s.get<string>('arch') || undefined,
+    arch: arm ?? (s.get<string>('arch') || undefined),
     crossCompile: s.get<string>('crossCompile') || cross,
     llvm: s.get<boolean>('llvm'),
     jobs: s.get<number>('jobs') || os.cpus().length,
@@ -248,24 +277,24 @@ async function ensureConfig(c: BuildConfig) {
   }
   if (fs.existsSync(path.join(c.objDir, '.config'))) return;
   const vmConfig = 'Small VM Config';
-  const piConfig = 'Raspberry Pi 4 Config';
-  const forPi = currentTarget().type === 'rpi4';
+  const board = BOARDS[currentTarget().type];
+  const boardConfig = `${board?.label} Config`;
   const pick = await vscode.window.showInformationMessage(`${c.objDir} has no .config yet. Create one?`,
-    ...(forPi ? [piConfig] : c.arch ? [] : [vmConfig]), 'Default Config', 'menuconfig');
+    ...(board ? [boardConfig] : c.arch ? [] : [vmConfig]), 'Default Config', 'menuconfig');
   if (!pick) throw new Cancelled();
   if (pick === 'menuconfig') {
     await menuconfig();
     throw new Cancelled();
   }
   if (pick === vmConfig) await createVmConfig(c);
-  else if (pick === piConfig) await createPiConfig(c);
+  else if (board && pick === boardConfig) await createBoardConfig(c, board);
   else if (!await runMake(c, 'Create config', ['defconfig'])) throw new UserError('Could not create .config.');
 }
 
-async function createPiConfig(c: BuildConfig) {
-  const ok = await runMake(c, 'Create Pi config', [piDefconfig(c.tree)])
-    && await runTask(c, 'Adjust Pi config', 'scripts/config', piConfigArgs(c.tree, path.join(c.objDir, '.config')))
-    && await runMake(c, 'Finish Pi config', ['olddefconfig']);
+async function createBoardConfig(c: BuildConfig, board: NonNullable<typeof BOARDS[Target['type']]>) {
+  const ok = await runMake(c, `Create ${board.label} config`, [board.defconfig(c.tree)])
+    && await runTask(c, `Adjust ${board.label} config`, 'scripts/config', board.configArgs(c.tree, path.join(c.objDir, '.config')))
+    && await runMake(c, `Finish ${board.label} config`, ['olddefconfig']);
   if (!ok) throw new UserError('Could not create .config.');
 }
 
@@ -442,20 +471,36 @@ async function run() {
   const t = currentTarget();
   if (!await checkFresh(c)) return;
   if (t.type === 'vng') return bootVm(c, t);
-  if (t.type === 'rpi4') return deployPi(c, t);
+  if (isTrial(t)) return deployOnce(c, t);
   await deployKernel(c, t);
 }
 
-async function deployPi(c: BuildConfig, t: Rpi4Target) {
-  const missing = piMissingOptions(fs.readFileSync(path.join(c.objDir, '.config'), 'utf8'));
+async function deployOnce(c: BuildConfig, t: TrialTarget) {
+  const board = BOARDS[t.type]!;
+  const missing = board.missingOptions(fs.readFileSync(path.join(c.objDir, '.config'), 'utf8'));
   if (missing.length && !await vscode.window.showWarningMessage(
-    `This kernel probably cannot start from the Pi's SD card. These must be built in: ${missing.join(', ')}.`, 'Continue Anyway')) return;
+    `This kernel probably cannot start from the board's SD card. These must be built in: ${missing.join(', ')}.`, 'Continue Anyway')) return;
   const ok = await vscode.window.showWarningMessage(`Boot this kernel on ${t.host}?`, {
     modal: true,
-    detail: 'The Pi will reboot now and run this kernel once. Its normal kernel and config.txt are not changed, and the next reboot returns to them.',
+    detail: 'The board will reboot now and run this kernel once. Its normal kernel is not changed, and the next reboot returns to it.',
   }, 'Boot Once');
-  if (ok && !await runTask(c, `Boot on ${t.name}`, 'sh', ['-c', piDeploy(t, c, builtRelease(c.objDir)!)])) {
+  if (ok && !await runTask(c, `Boot on ${t.name}`, 'sh', ['-c', board.deploy(t, c, builtRelease(c.objDir)!)])) {
     throw new UserError(`The kernel is not running on ${t.name}. See the terminal for the reason.`);
+  }
+}
+
+/** Prepares a board whose own boot loader cannot try a kernel once. */
+async function setUpBoard() {
+  const t = currentTarget();
+  if (t.type !== 'tinker-s') throw new UserError(`"${t.name}" needs no setup. This is only for the Tinker Board S.`);
+  const c = await buildConfig();
+  const ok = await vscode.window.showWarningMessage(`Change the boot script on ${t.host}?`, {
+    modal: true,
+    detail: 'This adds a few lines to /boot/boot.cmd, so that the board can try a kernel once and then return to its own. ' +
+      'The original is kept as /boot/boot.cmd.before-vskernel. The board does not reboot.',
+  }, 'Set Up');
+  if (ok && !await runTask(c, `Set up ${t.name}`, 'ssh', ['-o', 'BatchMode=yes', t.host, tinkerSetUp()])) {
+    throw new UserError(`${t.name} was not set up. See the terminal for the reason.`);
   }
 }
 
@@ -623,7 +668,7 @@ export function activate(context: vscode.ExtensionContext) {
   refreshStatus();
 
   const commands: Record<string, () => unknown> = {
-    build, buildFile, compileCommands, listFiles, checkpatch: checkpatchActive, selectTree, selectTarget, run, reloadModule, debug, menuconfig, xconfig,
+    build, buildFile, compileCommands, listFiles, checkpatch: checkpatchActive, selectTree, selectTarget, run, setUpBoard, reloadModule, debug, menuconfig, xconfig,
     configure: () => configure(), configureOption, menu: showMenu,
   };
   for (const [name, fn] of Object.entries(commands)) {

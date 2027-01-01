@@ -1,32 +1,21 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { after, test } from 'node:test';
+import { test } from 'node:test';
 import { parseCheckpatch } from '../src/core/checkpatch';
 import { changes, configValues, fileKinds, FileLists, leftOut, parseDryRun, planDir, planSource, setUpPlan, compileCommandsText, sourceFiles } from '../src/core/files';
 import { parseCompilerLine } from '../src/core/gcc';
 import { KconfigSession } from '../src/core/kconfig';
-import { BuildConfig, makeArgs, moduleName, moduleTarget, relativeToTree } from '../src/core/make';
+import { BuildConfig, configArch, makeArgs, moduleName, moduleTarget, relativeToTree } from '../src/core/make';
 import { navigates, updateNavigation } from '../src/core/navigation';
 import { controlledFiles, optionFiles } from '../src/core/optionFiles';
 import { piCleanup, piDeploy, piInstall, piMissingOptions, piPreflight } from '../src/core/pi';
+import { BOOT_HOOK, tinkerCleanup, tinkerDeploy, tinkerInstall, tinkerMissingOptions, tinkerPreflight, tinkerSetUp } from '../src/core/tinker';
 import { sq, sshDeployKernel, sshReloadModule, vngArgs } from '../src/core/target';
 import { discoverTrees, findTree, foreignObjDir, sourceVersion, staleBuild } from '../src/core/tree';
-
-const made: string[] = [];
-after(() => made.forEach(d => fs.rmSync(d, { recursive: true, force: true })));
-
-function scratch(files: Record<string, string>): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vskernel-'));
-  made.push(dir);
-  for (const [f, text] of Object.entries(files)) {
-    fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
-    fs.writeFileSync(path.join(dir, f), text);
-  }
-  return dir;
-}
+import { armbianScript, fakeBoard, fakeTinker, scratch } from './fake';
 
 const MAKEFILE = 'VERSION = 7\nPATCHLEVEL = 4\nSUBLEVEL = 0\nEXTRAVERSION = -rc1\nNAME = X\n';
 const cfg: BuildConfig = { tree: '/src', objDir: '/obj', jobs: 4, extraArgs: ['W=1'], arch: 'arm64', crossCompile: 'aarch64-linux-gnu-' };
@@ -127,31 +116,6 @@ test('Pi scripts are valid shell and never write config.txt', () => {
   assert.deepEqual(piMissingOptions('CONFIG_ARM64=y\nCONFIG_EXT4_FS=m\nCONFIG_MMC_BLOCK=y\n'), ['MMC_SDHCI_IPROC', 'EXT4_FS']);
 });
 
-/** Runs a Pi script against a directory that stands in for the Pi. */
-function fakePi(files: Record<string, string>) {
-  const root = scratch({
-    'proc/device-tree/model': 'Raspberry Pi 4 Model B Rev 1.4\0', 'proc/locks': '', 'lib/modules/x': '', 'var/lib/dpkg/lock-frontend': '',
-    'bin/sudo': '#!/bin/sh\n[ "$1" != -n ] || shift\nexec "$@"\n', 'bin/depmod': '#!/bin/sh\n', 'bin/rsync': '#!/bin/sh\n', 'bin/sync': '#!/bin/sh\n',
-    'bin/findmnt': '#!/bin/sh\necho /dev/mmcblk0p2\n', 'bin/lsblk': '#!/bin/sh\necho c1b80844-02\n', ...files,
-  });
-  for (const f of fs.readdirSync(path.join(root, 'bin'))) fs.chmodSync(path.join(root, 'bin', f), 0o755);
-  const at = (f: string) => path.join(root, f);
-  return {
-    at,
-    read: (f: string) => fs.readFileSync(at(f), 'utf8'),
-    upload: () => {
-      fs.mkdirSync(at('tmp/vskernel-boot'), { recursive: true });
-      fs.writeFileSync(at('tmp/vskernel-boot/kernel8.img'), 'test kernel');
-      fs.writeFileSync(at('tmp/vskernel-boot/bcm2711-rpi-4-b.dtb'), 'dtb');
-    },
-    run: (script: string): string => {
-      const local = script.replace(/(?<![\w/$}.])\/(boot|proc|lib|var|tmp)(?=\/|;|\s|$)/g, `${root}/$1`);
-      const r = spawnSync('sh', ['-c', local], { encoding: 'utf8', env: { ...process.env, PATH: `${at('bin')}:${process.env.PATH}` } });
-      return r.status === 0 ? 'ok' : r.stderr.replaceAll(root, '');
-    },
-  };
-}
-
 const ubuntu = {
   'boot/firmware/autoboot.txt': '[all]\ntryboot_a_b=1\n',
   'boot/firmware/config.txt': '[all]\nos_prefix=current/\n\n[tryboot]\nos_prefix=new/\n\n[all]\nkernel=vmlinuz\ninitramfs initrd.img followkernel\n',
@@ -162,7 +126,7 @@ const ubuntu = {
 };
 
 test('Pi with two startup slots: uses the spare one and empties it', () => {
-  const pi = fakePi(ubuntu);
+  const pi = fakeBoard(ubuntu);
   const kept = Object.keys(ubuntu).map(f => pi.read(f));
   for (let i = 0; i < 2; i++) {
     pi.upload();
@@ -188,7 +152,7 @@ test('Pi with two startup slots: leaves Ubuntu updates alone', () => {
     [{ 'boot/firmware/config.txt': 'kernel=vmlinuz\n' }, /does not know/],
   ];
   for (const [files, error] of cases) {
-    const pi = fakePi({ ...ubuntu, ...files });
+    const pi = fakeBoard({ ...ubuntu, ...files });
     pi.upload();
     const before = fs.readdirSync(pi.at('boot'), { recursive: true });
     assert.match(pi.run(piPreflight('7.4.0')), error);
@@ -197,7 +161,7 @@ test('Pi with two startup slots: leaves Ubuntu updates alone', () => {
     assert.deepEqual(fs.readdirSync(pi.at('boot'), { recursive: true }), before);
     assert.equal(fs.existsSync(pi.at('lib/modules/7.4.0')), false);
   }
-  const pi = fakePi(ubuntu);
+  const pi = fakeBoard(ubuntu);
   fs.writeFileSync(pi.at('proc/locks'), `1: POSIX  ADVISORY  WRITE 9 b3:02:${fs.statSync(pi.at('var/lib/dpkg/lock-frontend')).ino} 0 EOF\n`);
   assert.match(pi.run(piPreflight('7.4.0')), /installing updates/);
   fs.writeFileSync(pi.at('bin/df'), '#!/bin/sh\nprintf "h\\nd 1 1 4096 1 /\\n"\n', { mode: 0o755 });
@@ -209,7 +173,7 @@ test('Pi with two startup slots: leaves Ubuntu updates alone', () => {
 
 test('Pi with Raspberry Pi OS: uses tryboot.txt', () => {
   const config = 'dtparam=audio=on\ndtoverlay=vc4-kms-v3d\nauto_initramfs=1\n[all]\nenable_uart=1\n';
-  const pi = fakePi({ 'boot/firmware/config.txt': config, 'boot/firmware/cmdline.txt': 'root=PARTUUID=ab-02 rootwait\n' });
+  const pi = fakeBoard({ 'boot/firmware/config.txt': config, 'boot/firmware/cmdline.txt': 'root=PARTUUID=ab-02 rootwait\n' });
   pi.upload();
   assert.equal(pi.run(piPreflight('7.4.0')), 'ok');
   assert.equal(pi.run(piInstall('7.4.0')), 'ok');
@@ -222,6 +186,75 @@ test('Pi with Raspberry Pi OS: uses tryboot.txt', () => {
   assert.equal(pi.read('boot/firmware/tryboot.txt'), tryboot);
   fs.writeFileSync(pi.at('boot/firmware/tryboot.txt'), 'kernel=other\n');
   assert.match(pi.run(piPreflight('7.4.0')), /already used/);
+});
+
+test('Tinker Board: setup adds to the boot script once and keeps the original', () => {
+  const b = fakeTinker();
+  assert.match(b.run(tinkerPreflight('7.4.0')), /not set up/);
+  assert.equal(b.run(tinkerSetUp()), 'ok');
+  const once = b.read('boot/boot.cmd');
+  assert.equal(b.run(tinkerSetUp()), 'ok');
+  assert.equal(b.read('boot/boot.cmd'), once);
+  assert.equal(b.read('boot/boot.scr').slice(72), once);
+  const lines = once.split('\n');
+  assert.equal([...lines.slice(0, 4), ...lines.slice(4 + BOOT_HOOK.split('\n').length)].join('\n'), armbianScript);
+  assert.equal(b.read('boot/boot.cmd.before-vskernel'), armbianScript);
+  assert.equal(b.read('boot/boot.scr.before-vskernel').slice(72), armbianScript);
+  assert.deepEqual(fs.readdirSync(b.at('boot')).sort(),
+    ['armbianEnv.txt', 'boot.cmd', 'boot.cmd.before-vskernel', 'boot.scr', 'boot.scr.before-vskernel', 'zImage']);
+  // An Armbian update that replaces the script is noticed, and setup can be repeated.
+  for (const [f, text] of [['boot.cmd', `${armbianScript}# new\n`], ['boot.scr', `${'\0'.repeat(72)}${armbianScript}# new\n`]]) fs.writeFileSync(b.at(`boot/${f}`), text);
+  assert.match(b.run(tinkerPreflight('7.4.0')), /not set up/);
+  assert.equal(b.run(tinkerSetUp()), 'ok');
+  assert.equal(b.run(tinkerPreflight('7.4.0')), 'ok');
+  assert.match(b.read('boot/boot.cmd.before-vskernel'), /# new/);
+});
+
+test('Tinker Board: a trial boot sets the flag and touches nothing else', () => {
+  const b = fakeTinker();
+  assert.equal(b.run(tinkerSetUp()), 'ok');
+  const before = [b.card(), b.read('boot/boot.scr'), b.read('boot/zImage')];
+  for (let i = 0; i < 2; i++) {
+    b.upload();
+    assert.equal(b.run(tinkerPreflight('7.4.0')), 'ok');
+    assert.equal(b.run(tinkerInstall('7.4.0')), 'ok');
+    assert.equal(b.flag(), 'VSKN');
+  }
+  assert.deepEqual(fs.readdirSync(b.at('boot/vskernel')).sort(), ['boot.cmd', 'boot.scr', 'rk3288-tinker-s.dtb', 'zImage']);
+  const script = b.read('boot/vskernel/boot.cmd');
+  assert.match(script, /root=PARTUUID=12271db7-01 rootwait rootfstype=ext4 .*panic=10"/);
+  assert.match(script, /load \$\{devtype\} \$\{devnum\} \$\{kernel_addr_r\} \$\{prefix\}vskernel\/zImage && .*bootz \$\{kernel_addr_r\} - \$\{fdt_addr_r\}; fi\n/);
+  assert.equal(b.run(tinkerCleanup()), 'ok');
+  assert.equal(b.flag(), '');
+  assert.equal(fs.existsSync(b.at('boot/vskernel')), false);
+  assert.deepEqual([b.card(), b.read('boot/boot.scr'), b.read('boot/zImage')], before);
+});
+
+test('Tinker Board: refuses boards and cards it does not know', () => {
+  const used = '\0'.repeat(8120 * 512) + 'data' + '\0'.repeat(71 * 512);
+  const cases: [Record<string, string>, RegExp][] = [
+    [{ 'proc/device-tree/model': 'Rockchip RK3288 Asus Tinker Board\0' }, /not an Asus Tinker Board S/],
+    [{ 'dev/mmcblk0': used }, /is in use/],
+    [{ 'sys/class/block/mmcblk0/mmcblk0p1/start': '2048\n' }, /starts too early/],
+    [{ 'boot/boot.scr': '\0'.repeat(72) + 'other' }, /not made from/],
+    [{ 'boot/boot.cmd': 'bootz\n', 'boot/boot.scr': `${'\0'.repeat(72)}bootz\n` }, /not one that VSKernel knows/],
+  ];
+  for (const [files, error] of cases) {
+    const b = fakeTinker(files);
+    const before = [b.read('boot/boot.cmd'), b.read('boot/boot.scr'), b.read('dev/mmcblk0')];
+    assert.match(b.run(tinkerSetUp()), error);
+    assert.deepEqual([b.read('boot/boot.cmd'), b.read('boot/boot.scr'), b.read('dev/mmcblk0')], before);
+  }
+});
+
+test('Tinker Board: deploy script and config checks', () => {
+  const arm: BuildConfig = { ...cfg, arch: 'arm', crossCompile: 'arm-linux-gnueabihf-' };
+  const deploy = tinkerDeploy({ type: 'tinker-s', name: 't', host: 'me@tinker' }, arm, '7.4.0-vskernel+');
+  for (const s of [deploy, tinkerSetUp(), tinkerPreflight('7.4.0'), tinkerInstall('7.4.0'), tinkerCleanup()]) execFileSync('sh', ['-n', '-c', s]);
+  assert.match(deploy, /arch\/arm\/boot\/zImage/);
+  assert.deepEqual(tinkerMissingOptions('CONFIG_ARM=y\nCONFIG_ARCH_ROCKCHIP=y\nCONFIG_MMC_BLOCK=y\nCONFIG_MMC_DW_ROCKCHIP=m\nCONFIG_REGULATOR_RK808=y\n'), ['MMC_DW_ROCKCHIP', 'EXT4_FS']);
+  const dir = scratch({ a: 'CONFIG_ARM64=y\n', b: 'CONFIG_ARM=y\n', c: 'CONFIG_X86_64=y\n' });
+  assert.deepEqual(['a', 'b', 'c', 'd'].map(f => configArch(path.join(dir, f))), ['arm64', 'arm', 'other', undefined]);
 });
 
 const { KERNEL_TREE: tree, KERNEL_OBJ: objDir = tree } = process.env;

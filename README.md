@@ -115,6 +115,37 @@ are left out with mainline, and the screen may stay blank. Use wired Ethernet fo
 the first boot. Early Pi 4 boards (revisions 1.0 and 1.1) only support
 this if their EEPROM is not write-protected.
 
+## Asus Tinker Board S
+
+This target also runs your kernel **once**. The board's normal kernel is never
+changed, and its next reboot returns to it.
+
+```json
+"vskernel.targets": [
+  { "type": "tinker-s", "name": "Tinker Board", "host": "me@tinker.local", "buildDir": "/home/me/build/tinker" }
+]
+```
+
+On the board, you need Armbian on an SD card, SSH login with a key, `sudo` without a
+password, and `rsync`. On your computer, install `gcc-arm-linux-gnueabihf`.
+
+Armbian cannot try a kernel once by itself, so run **Kernel: Set Up Board for Trial
+Boots** first. It adds a few lines to `/boot/boot.cmd` and keeps the original as
+`/boot/boot.cmd.before-vskernel`. If an Armbian update replaces the script, VSKernel
+tells you to run it again. After that, build and deploy as for the Pi, choosing
+**Tinker Board S Config** if there is no `.config`.
+
+A deploy puts the kernel in `/boot/vskernel/` and sets a flag in an unused sector
+before the first partition. U-Boot clears the flag before it starts the kernel, so
+if the kernel panics or you cut the power, the board starts its normal kernel.
+A serial console on UART2 (115200 baud) shows what U-Boot and the kernel are doing.
+
+To undo the setup, run this on the board:
+
+```sh
+cd /boot && sudo mv boot.cmd.before-vskernel boot.cmd && sudo mv boot.scr.before-vskernel boot.scr
+```
+
 ## Other boards
 
 For cross builds, set `vskernel.arch` and `vskernel.crossCompile`, and usually
@@ -184,6 +215,13 @@ To also test the Kconfig helper, name a kernel tree and a build directory that
 has a `.config`. The test does not change the `.config`.
 
     KERNEL_TREE=~/linux KERNEL_OBJ=~/build npm test
+
+To also test the Tinker Board's boot script in a real U-Boot, install `qemu-system-arm`
+and `u-boot-tools`, and build a U-Boot for QEMU once. With `TINKER_OBJ`, a build for the
+board, this also starts that kernel, lets it crash, and checks that the next boot is normal.
+
+    test/build-uboot.sh ~/build/uboot
+    UBOOT=~/build/uboot/obj/u-boot.bin TINKER_OBJ=~/build/tinker npm test
 
 ## License
 

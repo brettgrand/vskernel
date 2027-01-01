@@ -34,7 +34,15 @@ export interface Rpi4Target {
   gdbRemote?: string;
 }
 
-export type Target = VngTarget | SshTarget | Rpi4Target;
+/** An Asus Tinker Board S running Armbian from its SD card. */
+export interface TinkerTarget extends Omit<Rpi4Target, 'type'> {
+  type: 'tinker-s';
+}
+
+/** Boards that boot a new kernel once and then return to their own. */
+export type TrialTarget = Rpi4Target | TinkerTarget;
+
+export type Target = VngTarget | SshTarget | TrialTarget;
 
 /** vng's --debug always serves GDB on this port. */
 export const VNG_GDB = 'localhost:1234';
@@ -93,7 +101,7 @@ export function vngReloadModule(objDir: string, ko: string): string {
 }
 
 /** Host shell script that copies a module to the target and reloads it. */
-export function sshReloadModule(t: SshTarget | Rpi4Target, ko: string): string {
+export function sshReloadModule(t: SshTarget | TrialTarget, ko: string): string {
   const remote = `/tmp/${path.basename(ko)}`;
   return [
     `scp ${sq(ko)} ${sq(`${t.host}:${remote}`)}`,

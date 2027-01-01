@@ -67,6 +67,11 @@
         "category": "Kernel"
       },
       {
+        "command": "vskernel.setUpBoard",
+        "title": "Set Up Board for Trial Boots",
+        "category": "Kernel"
+      },
+      {
         "command": "vskernel.debug",
         "title": "Debug on Target",
         "category": "Kernel"
@@ -316,6 +321,35 @@
                   "host": {
                     "type": "string",
                     "description": "The Pi's host name, user@host, or an alias from ~/.ssh/config."
+                  },
+                  "buildDir": {
+                    "type": "string",
+                    "description": "Absolute path of a build directory for this board."
+                  },
+                  "gdbRemote": {
+                    "type": "string",
+                    "description": "host:port, or a serial device wired to kgdb."
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "name",
+                  "host"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "tinker-s"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "host": {
+                    "type": "string",
+                    "description": "The board's host name, user@host, or an alias from ~/.ssh/config."
                   },
                   "buildDir": {
                     "type": "string",

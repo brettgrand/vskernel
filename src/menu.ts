@@ -23,6 +23,7 @@ const GROUPS: { label: string; actions: Action[] }[] = [
     { command: 'checkpatch', label: 'Run checkpatch on Current File', icon: 'checklist' },
     { command: 'compileCommands', label: 'Set Up Code Navigation', icon: 'symbol-reference', hint: 'compile_commands.json' },
     { command: 'listFiles', label: 'List Files in This Config', icon: 'list-tree' },
+    { command: 'setUpBoard', label: 'Set Up Board for Trial Boots', icon: 'circuit-board', hint: 'Tinker Board S' },
     { command: 'menuconfig', label: 'Open menuconfig', icon: 'terminal' },
     { command: 'xconfig', label: 'Open Graphical Config Editor', icon: 'window' },
   ] },

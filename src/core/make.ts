@@ -25,10 +25,11 @@ export function makeArgs(c: BuildConfig, targets: string[] = []): string[] {
   ];
 }
 
-/** Whether a .config is for arm64, or undefined if there is no such file. */
-export function isArm64Config(dotConfig: string): boolean | undefined {
+/** Which processor a .config is for, or undefined if there is no such file. */
+export function configArch(dotConfig: string): 'arm64' | 'arm' | 'other' | undefined {
   try {
-    return /^CONFIG_ARM64=y$/m.test(fs.readFileSync(dotConfig, 'utf8'));
+    const text = fs.readFileSync(dotConfig, 'utf8');
+    return /^CONFIG_ARM64=y$/m.test(text) ? 'arm64' : /^CONFIG_ARM=y$/m.test(text) ? 'arm' : 'other';
   } catch {
     return undefined;
   }
