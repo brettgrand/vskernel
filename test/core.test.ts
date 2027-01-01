@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -11,7 +11,7 @@ import { KconfigSession } from '../src/core/kconfig';
 import { BuildConfig, makeArgs, moduleName, moduleTarget, relativeToTree } from '../src/core/make';
 import { navigates, updateNavigation } from '../src/core/navigation';
 import { controlledFiles, optionFiles } from '../src/core/optionFiles';
-import { piDeploy, piInstall, piMissingOptions, piPreflight } from '../src/core/pi';
+import { piCleanup, piDeploy, piInstall, piMissingOptions, piPreflight } from '../src/core/pi';
 import { sq, sshDeployKernel, sshReloadModule, vngArgs } from '../src/core/target';
 import { discoverTrees, findTree, foreignObjDir, sourceVersion, staleBuild } from '../src/core/tree';
 
@@ -121,10 +121,107 @@ test('compiler output', () => {
 
 test('Pi scripts are valid shell and never write config.txt', () => {
   const deploy = piDeploy({ type: 'rpi4', name: 'p', host: "me@pi" }, cfg, '7.4.0-vskernel+');
-  for (const s of [deploy, piPreflight('7.4.0'), piInstall('7.4.0')]) execFileSync('sh', ['-n', '-c', s]);
+  for (const s of [deploy, piPreflight('7.4.0'), piInstall('7.4.0'), piCleanup()]) execFileSync('sh', ['-n', '-c', s]);
   for (const l of piInstall('7.4.0').split('\n')) assert.doesNotMatch(l, /(tee|cp|mv|rm) .*\/config\.txt/);
   assert.throws(() => piDeploy({ type: 'rpi4', name: 'p', host: 'pi' }, cfg, '7.4; rm -rf /'), /Unexpected/);
   assert.deepEqual(piMissingOptions('CONFIG_ARM64=y\nCONFIG_EXT4_FS=m\nCONFIG_MMC_BLOCK=y\n'), ['MMC_SDHCI_IPROC', 'EXT4_FS']);
+});
+
+/** Runs a Pi script against a directory that stands in for the Pi. */
+function fakePi(files: Record<string, string>) {
+  const root = scratch({
+    'proc/device-tree/model': 'Raspberry Pi 4 Model B Rev 1.4\0', 'proc/locks': '', 'lib/modules/x': '', 'var/lib/dpkg/lock-frontend': '',
+    'bin/sudo': '#!/bin/sh\n[ "$1" != -n ] || shift\nexec "$@"\n', 'bin/depmod': '#!/bin/sh\n', 'bin/rsync': '#!/bin/sh\n', 'bin/sync': '#!/bin/sh\n',
+    'bin/findmnt': '#!/bin/sh\necho /dev/mmcblk0p2\n', 'bin/lsblk': '#!/bin/sh\necho c1b80844-02\n', ...files,
+  });
+  for (const f of fs.readdirSync(path.join(root, 'bin'))) fs.chmodSync(path.join(root, 'bin', f), 0o755);
+  const at = (f: string) => path.join(root, f);
+  return {
+    at,
+    read: (f: string) => fs.readFileSync(at(f), 'utf8'),
+    upload: () => {
+      fs.mkdirSync(at('tmp/vskernel-boot'), { recursive: true });
+      fs.writeFileSync(at('tmp/vskernel-boot/kernel8.img'), 'test kernel');
+      fs.writeFileSync(at('tmp/vskernel-boot/bcm2711-rpi-4-b.dtb'), 'dtb');
+    },
+    run: (script: string): string => {
+      const local = script.replace(/(?<![\w/$}.])\/(boot|proc|lib|var|tmp)(?=\/|;|\s|$)/g, `${root}/$1`);
+      const r = spawnSync('sh', ['-c', local], { encoding: 'utf8', env: { ...process.env, PATH: `${at('bin')}:${process.env.PATH}` } });
+      return r.status === 0 ? 'ok' : r.stderr.replaceAll(root, '');
+    },
+  };
+}
+
+const ubuntu = {
+  'boot/firmware/autoboot.txt': '[all]\ntryboot_a_b=1\n',
+  'boot/firmware/config.txt': '[all]\nos_prefix=current/\n\n[tryboot]\nos_prefix=new/\n\n[all]\nkernel=vmlinuz\ninitramfs initrd.img followkernel\n',
+  'boot/firmware/current/state': 'good\n',
+  'boot/firmware/current/vmlinuz': 'ubuntu',
+  'boot/firmware/current/cmdline.txt': 'console=tty1 root=LABEL=writable rootfstype=ext4 panic=10 rootwait\n',
+  'boot/firmware/old/state': 'good\n',
+};
+
+test('Pi with two startup slots: uses the spare one and empties it', () => {
+  const pi = fakePi(ubuntu);
+  const kept = Object.keys(ubuntu).map(f => pi.read(f));
+  for (let i = 0; i < 2; i++) {
+    pi.upload();
+    assert.equal(pi.run(piPreflight('7.4.0')), 'ok');
+    assert.equal(pi.run(piInstall('7.4.0')), 'ok');
+  }
+  assert.deepEqual(fs.readdirSync(pi.at('boot/firmware/new')).sort(), ['bcm2711-rpi-4-b.dtb', 'cmdline.txt', 'vmlinuz', 'vskernel.txt']);
+  assert.equal(pi.read('boot/firmware/new/vmlinuz'), 'test kernel');
+  assert.equal(pi.read('boot/firmware/new/cmdline.txt'), 'console=tty1 root=PARTUUID=c1b80844-02 rootfstype=ext4 panic=10 rootwait panic=10\n');
+  assert.equal(fs.existsSync(pi.at('boot/firmware/tryboot.txt')), false);
+  assert.equal(pi.run(piCleanup()), 'ok');
+  assert.equal(fs.existsSync(pi.at('boot/firmware/new')), false);
+  assert.deepEqual(Object.keys(ubuntu).map(f => pi.read(f)), kept);
+});
+
+test('Pi with two startup slots: leaves Ubuntu updates alone', () => {
+  const cases: [Record<string, string>, RegExp][] = [
+    [{ 'boot/firmware/new/state': 'unknown\n' }, /update waiting/],
+    [{ 'boot/firmware/new/state': 'trying\n', 'boot/firmware/new/vskernel.txt': '' }, /update waiting/],
+    [{ 'boot/firmware/new/state': 'bad\n' }, /did not start/],
+    [{ 'boot/firmware/new/other': '' }, /something else/],
+    [{ 'boot/firmware/current/state': 'trying\n' }, /not finished/],
+    [{ 'boot/firmware/config.txt': 'kernel=vmlinuz\n' }, /does not know/],
+  ];
+  for (const [files, error] of cases) {
+    const pi = fakePi({ ...ubuntu, ...files });
+    pi.upload();
+    const before = fs.readdirSync(pi.at('boot'), { recursive: true });
+    assert.match(pi.run(piPreflight('7.4.0')), error);
+    assert.match(pi.run(piInstall('7.4.0')), error);
+    pi.run(piCleanup());
+    assert.deepEqual(fs.readdirSync(pi.at('boot'), { recursive: true }), before);
+    assert.equal(fs.existsSync(pi.at('lib/modules/7.4.0')), false);
+  }
+  const pi = fakePi(ubuntu);
+  fs.writeFileSync(pi.at('proc/locks'), `1: POSIX  ADVISORY  WRITE 9 b3:02:${fs.statSync(pi.at('var/lib/dpkg/lock-frontend')).ino} 0 EOF\n`);
+  assert.match(pi.run(piPreflight('7.4.0')), /installing updates/);
+  fs.writeFileSync(pi.at('bin/df'), '#!/bin/sh\nprintf "h\\nd 1 1 4096 1 /\\n"\n', { mode: 0o755 });
+  fs.writeFileSync(pi.at('proc/locks'), '');
+  pi.upload();
+  assert.match(pi.run(piInstall('7.4.0')), /4 MB free/);
+  assert.equal(fs.existsSync(pi.at('boot/firmware/new')), false);
+});
+
+test('Pi with Raspberry Pi OS: uses tryboot.txt', () => {
+  const config = 'dtparam=audio=on\ndtoverlay=vc4-kms-v3d\nauto_initramfs=1\n[all]\nenable_uart=1\n';
+  const pi = fakePi({ 'boot/firmware/config.txt': config, 'boot/firmware/cmdline.txt': 'root=PARTUUID=ab-02 rootwait\n' });
+  pi.upload();
+  assert.equal(pi.run(piPreflight('7.4.0')), 'ok');
+  assert.equal(pi.run(piInstall('7.4.0')), 'ok');
+  assert.equal(pi.read('boot/firmware/config.txt'), config);
+  assert.equal(pi.read('boot/firmware/vskernel/kernel8.img'), 'test kernel');
+  assert.equal(pi.read('boot/firmware/vskernel/cmdline.txt'), 'root=PARTUUID=ab-02 rootwait panic=10\n');
+  const tryboot = pi.read('boot/firmware/tryboot.txt');
+  assert.match(tryboot, /^# Written by VSKernel.*\n\[all\]\nenable_uart=1\n\n\[all\]\nos_prefix=vskernel\/\nkernel=kernel8\.img\n/);
+  assert.equal(pi.run(piCleanup()), 'ok');
+  assert.equal(pi.read('boot/firmware/tryboot.txt'), tryboot);
+  fs.writeFileSync(pi.at('boot/firmware/tryboot.txt'), 'kernel=other\n');
+  assert.match(pi.run(piPreflight('7.4.0')), /already used/);
 });
 
 const { KERNEL_TREE: tree, KERNEL_OBJ: objDir = tree } = process.env;

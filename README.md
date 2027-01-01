@@ -86,26 +86,32 @@ are never changed, and its next reboot returns to them.
 
 ```json
 "vskernel.targets": [
-  { "type": "rpi4", "name": "Pi 4", "host": "pi@raspberrypi.local", "buildDir": "/home/me/build/pi4" }
+  { "type": "rpi4", "name": "Pi 4", "host": "me@raspi4.local", "buildDir": "/home/me/build/pi4" }
 ]
 ```
 
-On the Pi, you need a 64-bit Raspberry Pi OS on an SD card, SSH login with a key,
-`sudo` without a password, and `rsync`. On your computer, install
+On the Pi, you need Ubuntu Server 26.04 or a 64-bit Raspberry Pi OS on an SD card,
+SSH login with a key, `sudo` without a password, and `rsync`. On your computer, install
 `gcc-aarch64-linux-gnu`. Architecture and compiler settings are automatic.
 
 1. Click the target in the status bar and choose the Pi.
 2. Run **Kernel: Build**. If there is no `.config`, choose **Raspberry Pi 4 Config**.
 3. Run **Kernel: Boot VM or Deploy to Board**.
 
-The kernel goes in `vskernel/` on the boot partition, selected by a `tryboot.txt`
-that the firmware reads for one boot only. VSKernel then waits for the Pi and
+The kernel goes on the boot partition, where the firmware uses it for one boot only:
+
+- **Ubuntu 26.04** has a spare startup slot, `new/`, for trying its own kernel
+  updates. VSKernel borrows it and empties it afterwards. It stops without changing
+  anything if Ubuntu is using the slot or installing updates.
+- **Raspberry Pi OS** gets a `vskernel/` directory, selected by a `tryboot.txt`.
+
+VSKernel then waits for the Pi and
 reports which kernel it is running. If the new kernel panics, the Pi restarts
 into its normal kernel by itself. If it hangs, unplug the power and plug it in again.
 
 Both mainline and [Raspberry Pi's kernel](https://github.com/raspberrypi/linux)
-can be used. With mainline, the overlays and `dtparam` lines in `config.txt` are
-left out, because they are made for Raspberry Pi's kernel. Use wired Ethernet for
+can be used. The overlays in `config.txt` are made for Raspberry Pi's kernel, so they
+are left out with mainline, and the screen may stay blank. Use wired Ethernet for
 the first boot. Early Pi 4 boards (revisions 1.0 and 1.1) only support
 this if their EEPROM is not write-protected.
 
